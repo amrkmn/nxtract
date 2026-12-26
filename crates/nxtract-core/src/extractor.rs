@@ -1,22 +1,27 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const STATE_FILE_NAME: &str = ".nxtract-state.json";
+pub const STATE_VERSION: u32 = 2;
+const FINGERPRINT_SAMPLE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputFingerprint {
     pub path: String,
     pub size: u64,
     pub modified_secs: u64,
+    pub modified_nanos: u32,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,44 +40,124 @@ pub enum ResumeStatus {
     DifferentInputs,
 }
 
+fn fingerprint_file_content(path: &Path, size: u64) -> Result<String, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open {} for fingerprinting: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+
+    let mut buf = vec![0u8; FINGERPRINT_SAMPLE_BYTES as usize];
+    if size <= FINGERPRINT_SAMPLE_BYTES * 3 {
+        let mut remaining = size;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            file.read_exact(&mut buf[..to_read]).map_err(|e| {
+                format!("Failed to read {} for fingerprinting: {e}", path.display())
+            })?;
+            hasher.update(&buf[..to_read]);
+            remaining -= to_read as u64;
+        }
+    } else {
+        let mid_offset = (size - FINGERPRINT_SAMPLE_BYTES) / 2;
+        let tail_offset = size - FINGERPRINT_SAMPLE_BYTES;
+        for offset in [0u64, mid_offset, tail_offset] {
+            file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                format!("Failed to seek {} for fingerprinting: {e}", path.display())
+            })?;
+            file.read_exact(&mut buf).map_err(|e| {
+                format!("Failed to read {} for fingerprinting: {e}", path.display())
+            })?;
+            hasher.update(&buf);
+        }
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(hex_lower(&digest))
+}
+
 pub fn fingerprint_inputs(inputs: &[PathBuf]) -> Result<Vec<InputFingerprint>, String> {
     let mut out = Vec::with_capacity(inputs.len());
     for p in inputs {
         let meta = fs::metadata(p)
             .map_err(|e| format!("Failed to read metadata for {}: {e}", p.display()))?;
-        let modified_secs = meta
+        let (modified_secs, modified_nanos) = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let size = meta.len();
+        let content_hash = fingerprint_file_content(p, size)?;
         let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
         out.push(InputFingerprint {
             path: canonical.to_string_lossy().into_owned(),
-            size: meta.len(),
+            size,
             modified_secs,
+            modified_nanos,
+            content_hash,
         });
     }
     Ok(out)
 }
 
+fn is_safe_work_dir_name(name: &str) -> bool {
+    if name.is_empty()
+        || !name.starts_with("_nsp_work")
+        || name == "."
+        || name == ".."
+        || name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn resolve_safe_work_dir(output: &Path, work_dir_name: &str) -> Option<PathBuf> {
+    if !is_safe_work_dir_name(work_dir_name) {
+        return None;
+    }
+    let candidate = output.join(work_dir_name);
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return None;
+    }
+    let canon_output = fs::canonicalize(output).ok()?;
+    let canon_candidate = fs::canonicalize(&candidate).ok()?;
+    if canon_candidate == canon_output || !canon_candidate.starts_with(&canon_output) {
+        return None;
+    }
+    Some(candidate)
+}
+
 fn load_state(output: &Path) -> Option<ExtractionState> {
     let raw = fs::read_to_string(output.join(STATE_FILE_NAME)).ok()?;
     let state: ExtractionState = serde_json::from_str(&raw).ok()?;
-    if state.version != 1 || state.work_dir.is_empty() {
+    if state.version != STATE_VERSION {
         return None;
     }
-    if !output.join(&state.work_dir).is_dir() {
-        return None;
-    }
+    resolve_safe_work_dir(output, &state.work_dir)?;
     Some(state)
 }
 
 fn save_state(output: &Path, state: &ExtractionState) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize extraction checkpoint: {e}"))?;
-    fs::write(output.join(STATE_FILE_NAME), raw)
-        .map_err(|e| format!("Failed to write extraction checkpoint: {e}"))
+    let mut tmp = tempfile::NamedTempFile::new_in(output)
+        .map_err(|e| format!("Failed to create temporary extraction checkpoint: {e}"))?;
+    tmp.write_all(raw.as_bytes())
+        .map_err(|e| format!("Failed to write extraction checkpoint: {e}"))?;
+    tmp.flush()
+        .map_err(|e| format!("Failed to flush extraction checkpoint: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync extraction checkpoint: {e}"))?;
+    tmp.persist(output.join(STATE_FILE_NAME))
+        .map_err(|e| format!("Failed to persist extraction checkpoint: {}", e.error))?;
+    Ok(())
 }
 
 pub fn check_resumable(output: &Path, inputs: &[PathBuf]) -> ResumeStatus {
@@ -176,20 +261,20 @@ pub fn nstool_binary_name() -> &'static str {
 
 pub fn detect_nstool() -> Option<PathBuf> {
     let bin_name = nstool_binary_name();
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        if let Some(dir) = PathBuf::from(appimage).parent() {
-            let local = dir.join(bin_name);
-            if local.is_file() {
-                return Some(local);
-            }
+    if let Some(appimage) = std::env::var_os("APPIMAGE")
+        && let Some(dir) = PathBuf::from(appimage).parent()
+    {
+        let local = dir.join(bin_name);
+        if local.is_file() {
+            return Some(local);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let local = dir.join(bin_name);
-            if local.is_file() {
-                return Some(local);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let local = dir.join(bin_name);
+        if local.is_file() {
+            return Some(local);
         }
     }
     if let Some(path_env) = std::env::var_os("PATH") {
@@ -208,10 +293,10 @@ pub fn detect_prod_keys(detected_tool: Option<&Path>) -> Option<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join(".switch").join("prod.keys"));
     }
-    if let Some(tool) = detected_tool {
-        if let Some(dir) = tool.parent() {
-            candidates.push(dir.join("prod.keys"));
-        }
+    if let Some(tool) = detected_tool
+        && let Some(dir) = tool.parent()
+    {
+        candidates.push(dir.join("prod.keys"));
     }
     if let Some(config_dir) = dirs::config_dir() {
         candidates.push(config_dir.join("Ryujinx").join("system").join("prod.keys"));
@@ -237,10 +322,10 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
-    } else if trimmed == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
+    } else if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
     }
     PathBuf::from(trimmed)
 }
@@ -352,7 +437,7 @@ pub fn parse_cnmt(path: &Path, ncas: &HashMap<String, PathBuf>) -> Result<Title,
     let extra = u16::from_le_bytes(data[14..16].try_into().unwrap()) as usize;
     let count = u16::from_le_bytes(data[16..18].try_into().unwrap()) as usize;
 
-    if !matches!(kind, 0x80 | 0x81 | 0x82) {
+    if !matches!(kind, 0x80..=0x82) {
         return Err(format!(
             "Unsupported title metadata type 0x{kind:02X} in {name}"
         ));
@@ -591,10 +676,10 @@ pub fn parse_max_key_generation_from_keys_str(raw: &str) -> Option<u32> {
         let hex_suffix = key_name
             .strip_prefix("master_key_")
             .or_else(|| key_name.strip_prefix("key_area_key_application_"));
-        if let Some(hex) = hex_suffix {
-            if let Ok(idx) = u32::from_str_radix(hex, 16) {
-                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
-            }
+        if let Some(hex) = hex_suffix
+            && let Ok(idx) = u32::from_str_radix(hex, 16)
+        {
+            max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
         }
     }
     max_idx.map(|idx| idx.saturating_add(1))
@@ -644,26 +729,27 @@ pub fn validate_nstool_output_with_keys(
             safe_lines[start..].join("\n")
         };
 
-        if failed_partition && lower.contains("aes-ctr key was not determined") {
-            if let Some(req_kg) = parse_nca_key_generation(text) {
-                let req_idx = req_kg.saturating_sub(1);
-                let hint = match keys_path.and_then(max_key_generation_in_keys) {
-                    Some(max_kg) if req_kg > max_kg => {
-                        let max_idx = max_kg.saturating_sub(1);
-                        format!(
-                            "Hint: prod.keys only supports up to Key Generation {max_kg} (master_key_{max_idx:02x}), but {source_name} requires Key Generation {req_kg} (master_key_{req_idx:02x}). Update prod.keys and retry."
-                        )
-                    }
-                    Some(_) => format!(
-                        "Hint: {source_name} uses Key Generation {req_kg} (master_key_{req_idx:02x}), which is present in prod.keys — a matching title ticket (.tik) may be missing."
-                    ),
-                    None => format!(
-                        "Hint: {source_name} requires Key Generation {req_kg} (master_key_{req_idx:02x}). Check prod.keys and title tickets."
-                    ),
-                };
-                detail.push('\n');
-                detail.push_str(&hint);
-            }
+        if failed_partition
+            && lower.contains("aes-ctr key was not determined")
+            && let Some(req_kg) = parse_nca_key_generation(text)
+        {
+            let req_idx = req_kg.saturating_sub(1);
+            let hint = match keys_path.and_then(max_key_generation_in_keys) {
+                Some(max_kg) if req_kg > max_kg => {
+                    let max_idx = max_kg.saturating_sub(1);
+                    format!(
+                        "Hint: prod.keys only supports up to Key Generation {max_kg} (master_key_{max_idx:02x}), but {source_name} requires Key Generation {req_kg} (master_key_{req_idx:02x}). Update prod.keys and retry."
+                    )
+                }
+                Some(_) => format!(
+                    "Hint: {source_name} uses Key Generation {req_kg} (master_key_{req_idx:02x}), which is present in prod.keys — a matching title ticket (.tik) may be missing."
+                ),
+                None => format!(
+                    "Hint: {source_name} requires Key Generation {req_kg} (master_key_{req_idx:02x}). Check prod.keys and title tickets."
+                ),
+            };
+            detail.push('\n');
+            detail.push_str(&hint);
         }
 
         let code_display = exit_code
@@ -696,7 +782,8 @@ fn has_word_error_bracket(text: &str) -> bool {
     let mut i = 0;
     while i + needle.len() <= bytes.len() {
         if &bytes[i..i + needle.len()] == needle {
-            let boundary_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let boundary_before =
+                i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
             if boundary_before {
                 return true;
             }
@@ -722,6 +809,7 @@ fn has_long_hex(line: &str) -> bool {
 }
 
 pub trait ToolRunner {
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         tool: &Path,
@@ -794,10 +882,8 @@ impl ToolRunner for RealRunner {
                     if cancelled.load(Ordering::SeqCst) {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(
-                            "Cancelled. Partial output and working files were retained."
-                                .to_string(),
-                        );
+                        return Err("Cancelled. Partial output and working files were retained."
+                            .to_string());
                     }
                     thread::sleep(Duration::from_millis(150));
                 }
@@ -822,7 +908,13 @@ impl ToolRunner for RealRunner {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| source.display().to_string());
-        validate_nstool_output_with_keys(status.code(), &text, &source_name, partition, Some(keys))?;
+        validate_nstool_output_with_keys(
+            status.code(),
+            &text,
+            &source_name,
+            partition,
+            Some(keys),
+        )?;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err("Cancelled. Partial output and working files were retained.".to_string());
@@ -1005,9 +1097,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 );
             }
             InputBatchKind::Unsupported => {
-                return Err(
-                    "All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.".to_string(),
-                );
+                return Err("All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.".to_string());
             }
             InputBatchKind::NupOnly => {
                 return crate::nup::extract_nups(
@@ -1061,7 +1151,9 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             .map_err(|e| format!("Failed to create output folder: {e}"))?;
 
         let (work_dir, mut state) = if let Some(existing) = state {
-            let wd = self.output.join(&existing.work_dir);
+            let wd = resolve_safe_work_dir(&self.output, &existing.work_dir).ok_or_else(|| {
+                "Checkpoint working directory is invalid or outside the output folder.".to_string()
+            })?;
             (self.log)("Resuming previous extraction from checkpoint.".to_string());
             (wd, existing)
         } else {
@@ -1075,7 +1167,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "_nsp_work".to_string());
             let fresh = ExtractionState {
-                version: 1,
+                version: STATE_VERSION,
                 work_dir: wd_name,
                 inputs: fingerprints,
                 unpacked_nsps: Vec::new(),
@@ -1106,7 +1198,11 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                     "[{i}/{}] Skipping already unpacked {name}",
                     inputs.len()
                 ));
-                folders.push(if folder.is_dir() { folder } else { legacy_folder });
+                folders.push(if folder.is_dir() {
+                    folder
+                } else {
+                    legacy_folder
+                });
                 continue;
             }
             if folder.exists() {
@@ -1172,11 +1268,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 crate::ncz::decompress_ncz(ncz_path, &nca_path, &self.cancelled, |done, total| {
                     let total_mb = ((total / (1024 * 1024)).max(1)) as usize;
                     let done_mb = ((done / (1024 * 1024)) as usize).min(total_mb);
-                    let pct = if total > 0 {
-                        ((done.saturating_mul(100)) / total) as usize
-                    } else {
-                        0
-                    };
+                    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0) as usize;
                     if pct != last_pct {
                         last_pct = pct;
                         progress(ProgressEvent::determinate(
@@ -1191,7 +1283,9 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 let _ = fs::remove_file(ncz_path);
             }
 
-            state.unpacked_nsps.push(i);
+            if !state.unpacked_nsps.contains(&i) {
+                state.unpacked_nsps.push(i);
+            }
             save_state(&self.output, &state)?;
             folders.push(folder);
         }
@@ -1229,7 +1323,11 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
 
         let mut titles = Vec::new();
         for (i, meta) in metas.iter().enumerate() {
-            (self.log)(format!("Reading title metadata ({}/{})", i + 1, metas.len()));
+            (self.log)(format!(
+                "Reading title metadata ({}/{})",
+                i + 1,
+                metas.len()
+            ));
             (self.progress)(ProgressEvent::indeterminate(format!(
                 "Reading metadata {}/{}",
                 i + 1,
@@ -1343,7 +1441,9 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 let exefs_dir = target.join("exefs");
                 if state.completed_targets.contains(&exefs_key) && exefs_dir.join("main").is_file()
                 {
-                    (self.log)(format!("  Program {index}: ExeFS (already extracted, skipping)"));
+                    (self.log)(format!(
+                        "  Program {index}: ExeFS (already extracted, skipping)"
+                    ));
                 } else {
                     if exefs_dir.exists() {
                         let _ = fs::remove_dir_all(&exefs_dir);
@@ -1363,7 +1463,9 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 let romfs_key = format!("game:{app_id:016X}:prog:{index}:romfs");
                 let romfs_dir = target.join("romfs");
                 if state.completed_targets.contains(&romfs_key) && romfs_dir.is_dir() {
-                    (self.log)(format!("  Program {index}: RomFS (already extracted, skipping)"));
+                    (self.log)(format!(
+                        "  Program {index}: RomFS (already extracted, skipping)"
+                    ));
                 } else {
                     if romfs_dir.exists() {
                         let _ = fs::remove_dir_all(&romfs_dir);
@@ -1454,7 +1556,11 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             "Finishing and removing temporary NCAs",
         ));
         // Only delete the unique working directory and checkpoint created by this invocation.
-        fs::remove_dir_all(&work_dir)
+        let safe_work_dir =
+            resolve_safe_work_dir(&self.output, &state.work_dir).ok_or_else(|| {
+                "Refusing to remove working directory outside the output folder.".to_string()
+            })?;
+        fs::remove_dir_all(&safe_work_dir)
             .map_err(|e| format!("Failed to remove working directory: {e}"))?;
         let state_file = self.output.join(STATE_FILE_NAME);
         if state_file.is_file() {
@@ -1586,14 +1692,22 @@ mod tests {
             if args.iter().any(|a| a == "--fstree") {
                 if matches!(ext.as_deref(), Some("nsp" | "nsz")) {
                     let (_, cid) = &self.specs[&source_name];
-                    let data_ext = if ext.as_deref() == Some("nsz") { "ncz" } else { "nca" };
+                    let data_ext = if ext.as_deref() == Some("nsz") {
+                        "ncz"
+                    } else {
+                        "nca"
+                    };
                     return Ok(format!(
                         "[PFS0/Tree]\n pfs:/\n  {cid}.{data_ext}\n  {cid}.cnmt.nca\n  {cid}.tik\n"
                     ));
                 }
                 if matches!(ext.as_deref(), Some("xci" | "xcz")) {
                     let (_, cid) = &self.specs[&source_name];
-                    let data_ext = if ext.as_deref() == Some("xcz") { "ncz" } else { "nca" };
+                    let data_ext = if ext.as_deref() == Some("xcz") {
+                        "ncz"
+                    } else {
+                        "nca"
+                    };
                     return Ok(format!(
                         "[PartitionFs/Tree]\n gamecard:/\n  update/\n   ignored_fw.nca\n  secure/\n   {cid}.{data_ext}\n   {cid}.cnmt.nca\n   {cid}.tik\n"
                     ));
@@ -1676,10 +1790,11 @@ mod tests {
 
         assert!(ext.output.join("exefs/main").is_file());
         assert!(ext.output.join("romfs/synthetic.bin").is_file());
-        assert!(ext
-            .output
-            .join("DLC/0000000000002001/romfs/synthetic.bin")
-            .is_file());
+        assert!(
+            ext.output
+                .join("DLC/0000000000002001/romfs/synthetic.bin")
+                .is_file()
+        );
         let basenca_extracts = ext
             .runner
             .calls
@@ -1823,12 +1938,16 @@ mod tests {
             tree_files(tree, None).unwrap().last().unwrap(),
             &PathBuf::from("1/patch4/nested.bin")
         );
-        assert!(tree_files("No tree here", None)
-            .unwrap_err()
-            .contains("readable filesystem tree"));
-        assert!(tree_files("[PFS0/Tree]\n pfs:/\n  ../\n   escaped.bin\n", None)
-            .unwrap_err()
-            .contains("unsafe"));
+        assert!(
+            tree_files("No tree here", None)
+                .unwrap_err()
+                .contains("readable filesystem tree")
+        );
+        assert!(
+            tree_files("[PFS0/Tree]\n pfs:/\n  ../\n   escaped.bin\n", None)
+                .unwrap_err()
+                .contains("unsafe")
+        );
     }
 
     #[test]
@@ -1883,12 +2002,15 @@ mod tests {
         fs::write(&nsp_b, b"game-b").unwrap();
 
         // Non-empty folder without checkpoint -> None
-        assert_eq!(check_resumable(&out, &[nsp_a.clone()]), ResumeStatus::None);
+        assert_eq!(
+            check_resumable(&out, std::slice::from_ref(&nsp_a)),
+            ResumeStatus::None
+        );
 
         let state = ExtractionState {
-            version: 1,
+            version: STATE_VERSION,
             work_dir: "_nsp_work_test".to_string(),
-            inputs: fingerprint_inputs(&[nsp_a.clone()]).unwrap(),
+            inputs: fingerprint_inputs(std::slice::from_ref(&nsp_a)).unwrap(),
             unpacked_nsps: vec![1],
             completed_targets: vec![],
         };
@@ -1896,7 +2018,7 @@ mod tests {
 
         // Matching inputs -> Resumable
         assert_eq!(
-            check_resumable(&out, &[nsp_a.clone()]),
+            check_resumable(&out, std::slice::from_ref(&nsp_a)),
             ResumeStatus::Resumable
         );
         // Different inputs -> DifferentInputs
@@ -1907,6 +2029,172 @@ mod tests {
         // Missing work dir -> None
         fs::remove_dir_all(&work).unwrap();
         assert_eq!(check_resumable(&out, &[nsp_a]), ResumeStatus::None);
+    }
+
+    #[test]
+    fn test_checkpoint_rejects_unsafe_work_dir_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let outside = tmp.path().join("important_outside");
+        let sibling_non_work = out.join("not_a_work_dir");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&sibling_non_work).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, b"do not delete").unwrap();
+
+        let nsp = tmp.path().join("game.nsp");
+        fs::write(&nsp, b"nsp-data").unwrap();
+        let inputs = fingerprint_inputs(std::slice::from_ref(&nsp)).unwrap();
+
+        let malicious_work_dirs = [
+            outside.to_string_lossy().into_owned(),
+            "../important_outside".to_string(),
+            "..\\important_outside".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "not_a_work_dir".to_string(),
+            "_nsp_work_a/sub".to_string(),
+            "_nsp_work_a\\sub".to_string(),
+        ];
+
+        for bad_wd in malicious_work_dirs {
+            let state = ExtractionState {
+                version: STATE_VERSION,
+                work_dir: bad_wd.clone(),
+                inputs: inputs.clone(),
+                unpacked_nsps: vec![],
+                completed_targets: vec![],
+            };
+            save_state(&out, &state).unwrap();
+            assert_eq!(
+                check_resumable(&out, std::slice::from_ref(&nsp)),
+                ResumeStatus::None,
+                "malicious work_dir {bad_wd:?} must not be resumable"
+            );
+            assert!(
+                load_state(&out).is_none(),
+                "load_state must reject malicious work_dir {bad_wd:?}"
+            );
+        }
+
+        // Extractor must reject the non-empty folder instead of resuming or deleting `outside`.
+        let mut runner = FakeRunner::new();
+        let base = runner.add(tmp.path(), "base.nsp", 0x1000, 0x80, 0);
+        let malicious = ExtractionState {
+            version: STATE_VERSION,
+            work_dir: outside.to_string_lossy().into_owned(),
+            inputs: fingerprint_inputs(std::slice::from_ref(&base)).unwrap(),
+            unpacked_nsps: vec![],
+            completed_targets: vec![],
+        };
+        save_state(&out, &malicious).unwrap();
+
+        let mut ext = make_extractor(tmp.path(), runner);
+        let err = ext.extract(std::slice::from_ref(&base)).unwrap_err();
+        assert!(err.contains("empty output"), "got: {err}");
+        assert!(outside.is_dir());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not delete");
+    }
+
+    #[test]
+    fn test_fingerprint_detects_same_size_same_second_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let work = out.join("_nsp_work_fp");
+        fs::create_dir_all(&work).unwrap();
+
+        let nsp = tmp.path().join("game.nsp");
+        fs::write(&nsp, b"AAAA1111").unwrap();
+        let fp1 = fingerprint_inputs(std::slice::from_ref(&nsp)).unwrap();
+
+        let state = ExtractionState {
+            version: STATE_VERSION,
+            work_dir: "_nsp_work_fp".to_string(),
+            inputs: fp1.clone(),
+            unpacked_nsps: vec![],
+            completed_targets: vec![],
+        };
+        save_state(&out, &state).unwrap();
+        assert_eq!(
+            check_resumable(&out, std::slice::from_ref(&nsp)),
+            ResumeStatus::Resumable
+        );
+
+        // Overwrite immediately (same second, identical byte length, different content).
+        fs::write(&nsp, b"BBBB2222").unwrap();
+        let fp2 = fingerprint_inputs(std::slice::from_ref(&nsp)).unwrap();
+        assert_eq!(fp1[0].size, fp2[0].size);
+        assert_ne!(fp1[0].content_hash, fp2[0].content_hash);
+        assert_eq!(
+            check_resumable(&out, std::slice::from_ref(&nsp)),
+            ResumeStatus::DifferentInputs
+        );
+
+        // Large file (> 3 * 64 KiB): changing middle or tail bytes must change content_hash.
+        let large = tmp.path().join("large.nsp");
+        let mut data = vec![0x11u8; 300 * 1024];
+        fs::write(&large, &data).unwrap();
+        let large_fp1 = fingerprint_inputs(std::slice::from_ref(&large)).unwrap();
+
+        data[150 * 1024] ^= 0xFF;
+        fs::write(&large, &data).unwrap();
+        let large_fp2 = fingerprint_inputs(std::slice::from_ref(&large)).unwrap();
+        assert_ne!(large_fp1[0].content_hash, large_fp2[0].content_hash);
+
+        data[300 * 1024 - 1] ^= 0xFF;
+        fs::write(&large, &data).unwrap();
+        let large_fp3 = fingerprint_inputs(std::slice::from_ref(&large)).unwrap();
+        assert_ne!(large_fp2[0].content_hash, large_fp3[0].content_hash);
+    }
+
+    #[test]
+    fn test_save_state_atomic_replace_and_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let work = out.join("_nsp_work_atomic");
+        fs::create_dir_all(&work).unwrap();
+
+        let nsp = tmp.path().join("game.nsp");
+        fs::write(&nsp, b"payload").unwrap();
+        let inputs = fingerprint_inputs(std::slice::from_ref(&nsp)).unwrap();
+
+        let state1 = ExtractionState {
+            version: STATE_VERSION,
+            work_dir: "_nsp_work_atomic".to_string(),
+            inputs: inputs.clone(),
+            unpacked_nsps: vec![],
+            completed_targets: vec![],
+        };
+        save_state(&out, &state1).unwrap();
+
+        let state2 = ExtractionState {
+            version: STATE_VERSION,
+            work_dir: "_nsp_work_atomic".to_string(),
+            inputs,
+            unpacked_nsps: vec![1],
+            completed_targets: vec!["game:0000000000001000:prog:0:exefs".to_string()],
+        };
+        save_state(&out, &state2).unwrap();
+
+        let loaded = load_state(&out).unwrap();
+        assert_eq!(loaded.unpacked_nsps, vec![1]);
+        assert_eq!(loaded.completed_targets.len(), 1);
+
+        // No leftover temporary files in output directory.
+        let mut names: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![STATE_FILE_NAME.to_string(), "_nsp_work_atomic".to_string()]
+        );
+
+        // Writing to a non-existent directory fails cleanly.
+        let missing = tmp.path().join("does_not_exist");
+        assert!(save_state(&missing, &state2).is_err());
     }
 
     #[test]
@@ -1971,10 +2259,11 @@ mod tests {
 
         assert!(ext.output.join("exefs/main").is_file());
         assert!(ext.output.join("romfs/synthetic.bin").is_file());
-        assert!(ext
-            .output
-            .join("DLC/0000000000002001/romfs/synthetic.bin")
-            .is_file());
+        assert!(
+            ext.output
+                .join("DLC/0000000000002001/romfs/synthetic.bin")
+                .is_file()
+        );
         // Verify XCI and XCZ used -x /secure
         let secure_calls = ext
             .runner
@@ -2007,8 +2296,14 @@ mod tests {
             Some(&old_keys),
         )
         .unwrap_err();
-        assert!(err_old.contains("Key Generation 19 (master_key_12)"), "got: {err_old}");
-        assert!(err_old.contains("Key Generation 22 (master_key_15)"), "got: {err_old}");
+        assert!(
+            err_old.contains("Key Generation 19 (master_key_12)"),
+            "got: {err_old}"
+        );
+        assert!(
+            err_old.contains("Key Generation 22 (master_key_15)"),
+            "got: {err_old}"
+        );
         assert!(err_old.contains("Update prod.keys"), "got: {err_old}");
 
         let new_keys = tmp.path().join("new_prod.keys");

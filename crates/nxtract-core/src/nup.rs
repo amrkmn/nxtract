@@ -25,8 +25,7 @@ const IO_CHUNK_SIZE: usize = 256 * 1024;
 const PKG_FLAG_STANDALONE_UPDATE: u8 = 0x01;
 const PKG_FLAG_LISTING: u8 = 0x02;
 const PKG_FLAG_LAUNCH_PROGRAM: u8 = 0x04;
-const PKG_KNOWN_FLAGS: u8 =
-    PKG_FLAG_STANDALONE_UPDATE | PKG_FLAG_LISTING | PKG_FLAG_LAUNCH_PROGRAM;
+const PKG_KNOWN_FLAGS: u8 = PKG_FLAG_STANDALONE_UPDATE | PKG_FLAG_LISTING | PKG_FLAG_LAUNCH_PROGRAM;
 
 const TLV_DISPLAY_VERSION: u16 = 0x0004;
 const TLV_TITLE_NAME: u16 = 0x0005;
@@ -258,25 +257,17 @@ impl NupContainer {
                     .checked_mul(PACKAGE_RECORD_SIZE as u64)
                     .ok_or_else(|| "NUP TOC package table size overflow.".to_string())?,
             )
-            .and_then(|v| {
-                v.checked_add(
-                    (dir_count as u64)
-                        .checked_mul(DIR_RECORD_SIZE as u64)?,
-                )
-            })
-            .and_then(|v| {
-                v.checked_add(
-                    (file_count as u64)
-                        .checked_mul(FILE_RECORD_SIZE as u64)?,
-                )
-            })
+            .and_then(|v| v.checked_add((dir_count as u64).checked_mul(DIR_RECORD_SIZE as u64)?))
+            .and_then(|v| v.checked_add((file_count as u64).checked_mul(FILE_RECORD_SIZE as u64)?))
             .ok_or_else(|| "NUP TOC table size overflow.".to_string())?;
 
         if pool_offset_u64 < needed
             || pool_offset_u64 > toc.len() as u64
             || (pool_offset_u64 - needed) % 4 != 0
         {
-            return Err(format!("Invalid NUP string pool_offset: 0x{pool_offset_u64:X}"));
+            return Err(format!(
+                "Invalid NUP string pool_offset: 0x{pool_offset_u64:X}"
+            ));
         }
         if pool_size_u64 > (toc.len() as u64) - pool_offset_u64 {
             return Err(format!("Invalid NUP string pool_size: 0x{pool_size_u64:X}"));
@@ -328,9 +319,7 @@ impl NupContainer {
                 ));
             };
             if pkg_flags & !PKG_KNOWN_FLAGS != 0 {
-                return Err(format!(
-                    "Package {i} has unknown flags: 0x{pkg_flags:02X}"
-                ));
+                return Err(format!("Package {i} has unknown flags: 0x{pkg_flags:02X}"));
             }
 
             let metadata = if meta_size > 0 {
@@ -419,7 +408,9 @@ impl NupContainer {
                     ));
                 }
             } else {
-                if extent_offset < blob_offset || extent_offset % 16 != 0 || extent_offset > file_size
+                if extent_offset < blob_offset
+                    || extent_offset % 16 != 0
+                    || extent_offset > file_size
                 {
                     return Err(format!(
                         "File {i} has invalid extent_offset: 0x{extent_offset:X}"
@@ -663,11 +654,10 @@ pub fn checked_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(format!("unsafe path component: {name:?}"));
     }
-    if name
-        .chars()
-        .any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
-    {
-        return Err(format!("path component contains forbidden character: {name:?}"));
+    if name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0')) {
+        return Err(format!(
+            "path component contains forbidden character: {name:?}"
+        ));
     }
     let mut comps = Path::new(name).components();
     match (comps.next(), comps.next()) {
@@ -698,28 +688,22 @@ where
 
     let out_existed = prepare_empty_output_dir(out_dir)?;
 
-    let result = extract_nup_into_prepared_dir(
-        archive,
-        out_dir,
-        verify_hashes,
-        cancelled,
-        log,
-        progress,
-    )
-    .map(|(completed_files, total_bytes)| {
-        progress(ProgressEvent::determinate(
-            "Complete",
-            completed_files,
-            completed_files,
-            String::new(),
-            0,
-        ));
-        log(format!(
-            "Done. Extracted {completed_files} files ({}) to {}.",
-            format_size(total_bytes),
-            out_dir.display()
-        ));
-    });
+    let result =
+        extract_nup_into_prepared_dir(archive, out_dir, verify_hashes, cancelled, log, progress)
+            .map(|(completed_files, total_bytes)| {
+                progress(ProgressEvent::determinate(
+                    "Complete",
+                    completed_files,
+                    completed_files,
+                    String::new(),
+                    0,
+                ));
+                log(format!(
+                    "Done. Extracted {completed_files} files ({}) to {}.",
+                    format_size(total_bytes),
+                    out_dir.display()
+                ));
+            });
 
     if result.is_err() {
         cleanup_output_dir(out_dir, out_existed);
@@ -849,15 +833,14 @@ fn prepare_empty_output_dir(out_dir: &Path) -> Result<bool, String> {
         if !out_dir.is_dir() {
             return Err("Choose a new or empty output folder to avoid mixing dumps.".to_string());
         }
-        let mut entries = fs::read_dir(out_dir)
-            .map_err(|e| format!("Failed to inspect output folder: {e}"))?;
+        let mut entries =
+            fs::read_dir(out_dir).map_err(|e| format!("Failed to inspect output folder: {e}"))?;
         if entries.next().is_some() {
             return Err("Choose a new or empty output folder to avoid mixing dumps.".to_string());
         }
         Ok(true)
     } else {
-        fs::create_dir_all(out_dir)
-            .map_err(|e| format!("Failed to create output folder: {e}"))?;
+        fs::create_dir_all(out_dir).map_err(|e| format!("Failed to create output folder: {e}"))?;
         Ok(false)
     }
 }
@@ -942,7 +925,12 @@ where
 
     let destinations = container.package_destinations(out_dir);
     let pkg_count = container.packages.len();
-    for (idx, (pkg, dest)) in container.packages.iter().zip(destinations.iter()).enumerate() {
+    for (idx, (pkg, dest)) in container
+        .packages
+        .iter()
+        .zip(destinations.iter())
+        .enumerate()
+    {
         let (p_files, p_bytes, _) = container.count_tree_stats(pkg.root_dir);
         let mut meta_parts = Vec::new();
         if let Some(ref title) = pkg.metadata.title_name {
@@ -1181,14 +1169,7 @@ where
                     file_node.size,
                 ));
             }
-            extract_file(
-                reader,
-                file_node,
-                &out_path,
-                verify_hashes,
-                cancelled,
-                buf,
-            )?;
+            extract_file(reader, file_node, &out_path, verify_hashes, cancelled, buf)?;
             *completed_files += 1;
             part.done_files += 1;
             part.done_bytes = part.done_bytes.saturating_add(file_node.size);
@@ -1207,23 +1188,21 @@ where
                     }
                 };
                 let hash_desc = if verify_hashes { ", sha256 ok" } else { "" };
+                log(format!("    {rel_path} ({codec_desc}{hash_desc})"));
+            } else if let Some(pct) = (part.done_files * 100).checked_div(part.total_files)
+                && pct >= part.next_percent_milestone
+                && part.next_percent_milestone < 100
+            {
                 log(format!(
-                    "    {rel_path} ({codec_desc}{hash_desc})"
+                    "  [{}] {}% · {} / {} files ({} / {})",
+                    part.name,
+                    pct,
+                    part.done_files,
+                    part.total_files,
+                    format_size(part.done_bytes),
+                    format_size(part.total_bytes),
                 ));
-            } else if part.total_files > 0 {
-                let pct = (part.done_files * 100) / part.total_files;
-                if pct >= part.next_percent_milestone && part.next_percent_milestone < 100 {
-                    log(format!(
-                        "  [{}] {}% · {} / {} files ({} / {})",
-                        part.name,
-                        pct,
-                        part.done_files,
-                        part.total_files,
-                        format_size(part.done_bytes),
-                        format_size(part.total_bytes),
-                    ));
-                    part.next_percent_milestone = ((pct / 10) + 1) * 10;
-                }
+                part.next_percent_milestone = ((pct / 10) + 1) * 10;
             }
         }
     }
@@ -1246,10 +1225,7 @@ fn extract_file(
         if verify_hashes {
             let empty_hash: [u8; 32] = Sha256::digest([]).into();
             if empty_hash != node.sha256 {
-                return Err(format!(
-                    "SHA-256 mismatch for empty file {}",
-                    node.name
-                ));
+                return Err(format!("SHA-256 mismatch for empty file {}", node.name));
             }
         }
         return Ok(());
@@ -1544,7 +1520,13 @@ mod tests {
 
         let mut pkg_roots = Vec::with_capacity(packages.len());
         for pkg in packages {
-            let root_idx = collect_dir(&pkg.root, &mut add_str, &mut dirs, &mut dir_pending, &mut files);
+            let root_idx = collect_dir(
+                &pkg.root,
+                &mut add_str,
+                &mut dirs,
+                &mut dir_pending,
+                &mut files,
+            );
             pkg_roots.push(root_idx as u32);
         }
 
@@ -1569,7 +1551,7 @@ mod tests {
             + files.len() * FILE_RECORD_SIZE;
         let pool_offset = needed + children_arr.len() * 4;
         let toc_size = pool_offset + string_pool.len();
-        let blob_offset = ((toc_offset as usize + toc_size + 15) / 16) * 16;
+        let blob_offset = (toc_offset as usize + toc_size).div_ceil(16) * 16;
 
         // Build blob region: first package metadata TLVs, then file extents (each 16-byte aligned)
         let mut blob = Vec::<u8>::new();
@@ -1784,7 +1766,11 @@ mod tests {
             fs::read(out_dir.join("romfs/data/level1.bin")).unwrap(),
             vec![0xAB; 64 * 1024]
         );
-        assert!(events.iter().any(|e| e.stage == "Complete" && e.total == Some(3)));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.stage == "Complete" && e.total == Some(3))
+        );
     }
 
     #[test]
@@ -1877,7 +1863,15 @@ mod tests {
         let out_dir = tmp.path().join("out");
         let cancelled = AtomicBool::new(false);
 
-        extract_nup(&archive, &out_dir, true, &cancelled, &mut |_| {}, &mut |_| {}).unwrap();
+        extract_nup(
+            &archive,
+            &out_dir,
+            true,
+            &cancelled,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap();
 
         assert_eq!(fs::read(out_dir.join("base/base.txt")).unwrap(), b"base1");
         assert_eq!(
@@ -1996,8 +1990,20 @@ mod tests {
 
     #[test]
     fn test_path_traversal_and_unsafe_names_rejected() {
-        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "C:foo", "bad\0name"] {
-            assert!(checked_name(bad).is_err(), "expected {bad:?} to be rejected");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "C:foo",
+            "bad\0name",
+        ] {
+            assert!(
+                checked_name(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
         }
         assert!(checked_name("normal_file.bin").is_ok());
 
@@ -2048,8 +2054,11 @@ mod tests {
 
         let toc_offset = read_u64_le(&bytes, 0x08) as usize;
         let toc_size = read_u64_le(&bytes, 0x10) as usize;
-        let children_off =
-            toc_offset + TOC_HEADER_SIZE + PACKAGE_RECORD_SIZE + 2 * DIR_RECORD_SIZE + FILE_RECORD_SIZE;
+        let children_off = toc_offset
+            + TOC_HEADER_SIZE
+            + PACKAGE_RECORD_SIZE
+            + 2 * DIR_RECORD_SIZE
+            + FILE_RECORD_SIZE;
         // children[0] = 1 (sub), children[1] = 2 (file "x") -> change children[1] to 0 (root)
         bytes[children_off + 4..children_off + 8].copy_from_slice(&0u32.to_le_bytes());
         let new_hash: [u8; 32] = Sha256::digest(&bytes[toc_offset..toc_offset + toc_size]).into();
@@ -2082,7 +2091,11 @@ mod tests {
             },
         }]);
         let p_deep = write_nup(&tmp, "deep.nup", &deep_bytes);
-        assert!(NupContainer::open(&p_deep).unwrap_err().contains("maximum depth"));
+        assert!(
+            NupContainer::open(&p_deep)
+                .unwrap_err()
+                .contains("maximum depth")
+        );
     }
 
     #[test]
@@ -2146,19 +2159,12 @@ mod tests {
         let cancelled = AtomicBool::new(false);
 
         let mut seen = 0usize;
-        let err = extract_nup(
-            &p,
-            &out,
-            true,
-            &cancelled,
-            &mut |_| {},
-            &mut |ev| {
-                if ev.current == "second.bin" {
-                    cancelled.store(true, Ordering::SeqCst);
-                }
-                seen += 1;
-            },
-        )
+        let err = extract_nup(&p, &out, true, &cancelled, &mut |_| {}, &mut |ev| {
+            if ev.current == "second.bin" {
+                cancelled.store(true, Ordering::SeqCst);
+            }
+            seen += 1;
+        })
         .unwrap_err();
         assert!(err.contains("cancelled"));
         assert!(seen > 0);
@@ -2194,7 +2200,11 @@ mod tests {
             },
         }]);
         let p_dup = write_nup(&tmp, "dup.nup", &dup_bytes);
-        assert!(NupContainer::open(&p_dup).unwrap_err().contains("Duplicate"));
+        assert!(
+            NupContainer::open(&p_dup)
+                .unwrap_err()
+                .contains("Duplicate")
+        );
 
         // 2. Diamond DAG: root -> [a, b], where both a and b point to the same child dir
         let mut dag_bytes = build_nup_bytes(&[TestPkgSpec {
@@ -2295,9 +2305,6 @@ mod tests {
         assert_eq!(complete_events.len(), 1);
         assert_eq!(complete_events[0].completed, 2);
         assert_eq!(complete_events[0].total, Some(2));
-        assert_eq!(
-            logs.iter().filter(|l| l.starts_with("Done.")).count(),
-            1
-        );
+        assert_eq!(logs.iter().filter(|l| l.starts_with("Done.")).count(), 1);
     }
 }

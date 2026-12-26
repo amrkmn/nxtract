@@ -113,13 +113,13 @@ pub fn analyze_nsp_entries(
     }
 
     for (idx, entry) in entries.iter_mut().enumerate() {
-        if entry.kind == NspKind::Update {
-            if let Some(&(_, best_idx)) = newest_update.get(&entry.base_group) {
-                if best_idx == idx {
-                    entry.is_newest_update = true;
-                } else {
-                    entry.is_skipped_update = true;
-                }
+        if entry.kind == NspKind::Update
+            && let Some(&(_, best_idx)) = newest_update.get(&entry.base_group)
+        {
+            if best_idx == idx {
+                entry.is_newest_update = true;
+            } else {
+                entry.is_skipped_update = true;
             }
         }
     }
@@ -186,16 +186,16 @@ fn parse_nsp_entry(
                 && token.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 title_id = u64::from_str_radix(token, 16).ok();
-            } else if version_num.is_none() {
-                if let Some(v_raw) = token.strip_prefix('v').or_else(|| token.strip_prefix('V')) {
-                    if let Ok(n) = v_raw.parse::<u32>() {
-                        version_num = Some(n);
-                        version_label = format_title_version(n);
-                    } else if !v_raw.is_empty()
-                        && v_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                    {
-                        version_label = format!("v{v_raw}");
-                    }
+            } else if version_num.is_none()
+                && let Some(v_raw) = token.strip_prefix('v').or_else(|| token.strip_prefix('V'))
+            {
+                if let Ok(n) = v_raw.parse::<u32>() {
+                    version_num = Some(n);
+                    version_label = format_title_version(n);
+                } else if !v_raw.is_empty()
+                    && v_raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                {
+                    version_label = format!("v{v_raw}");
                 }
             }
             rest = &after_open[close + 1..];
@@ -512,16 +512,15 @@ impl AssetSource for AppAssets {
         if let Some(px_str) = path
             .strip_prefix(APP_ICON_PREFIX)
             .and_then(|s| s.strip_suffix(".svg"))
+            && let Ok(px_size) = px_str.parse::<u32>()
         {
-            if let Ok(px_size) = px_str.parse::<u32>() {
-                let clamped = px_size.clamp(16, 512);
-                let sized = APP_ICON_SVG.replacen(
-                    r#"width="256" height="256""#,
-                    &format!(r#"width="{clamped}" height="{clamped}""#),
-                    1,
-                );
-                return Ok(Some(Cow::Owned(sized.into_bytes())));
-            }
+            let clamped = px_size.clamp(16, 512);
+            let sized = APP_ICON_SVG.replacen(
+                r#"width="256" height="256""#,
+                &format!(r#"width="{clamped}" height="{clamped}""#),
+                1,
+            );
+            return Ok(Some(Cow::Owned(sized.into_bytes())));
         }
         let svg_bytes: Option<&'static [u8]> = match path {
             ICON_PLUS => Some(

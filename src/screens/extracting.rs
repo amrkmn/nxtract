@@ -98,7 +98,13 @@ impl UnpackerApp {
                     .border_1()
                     .border_color(pal.divider)
                     .tooltip(move |window, cx| {
-                        build_path_tooltip("Output folder", out_tip.clone(), out_tip_pal, window, cx)
+                        build_path_tooltip(
+                            "Output folder",
+                            out_tip.clone(),
+                            out_tip_pal,
+                            window,
+                            cx,
+                        )
                     })
                     .child(icon_svg(ICON_FOLDER, 14.0, pal.text_muted))
                     .child(

@@ -139,34 +139,33 @@ fn parse_unpack_index(text: &str) -> Option<usize> {
 fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
     let mut items = Vec::new();
     let manifest_path = out_dir.join("extraction.json");
-    if let Ok(raw) = fs::read_to_string(&manifest_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(arr) = val.as_array() {
-                for entry in arr {
-                    let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("game");
-                    let tid = entry
-                        .get("title_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Title");
-                    let ver = entry.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let folder = entry.get("folder").and_then(|v| v.as_str());
-                    if let Some(folder_str) = folder {
-                        let is_dlc = kind == "dlc";
-                        let subtitle = if is_dlc {
-                            "DLC · kept separate".to_string()
-                        } else if ver > 0 {
-                            format!("Base + update {}", format_title_version(ver))
-                        } else {
-                            "Base game".to_string()
-                        };
-                        items.push(OutputItem {
-                            title: format!("Title {tid}"),
-                            subtitle,
-                            path: PathBuf::from(folder_str),
-                            is_dlc,
-                        });
-                    }
-                }
+    if let Ok(raw) = fs::read_to_string(&manifest_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(arr) = val.as_array()
+    {
+        for entry in arr {
+            let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("game");
+            let tid = entry
+                .get("title_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Title");
+            let ver = entry.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let folder = entry.get("folder").and_then(|v| v.as_str());
+            if let Some(folder_str) = folder {
+                let is_dlc = kind == "dlc";
+                let subtitle = if is_dlc {
+                    "DLC · kept separate".to_string()
+                } else if ver > 0 {
+                    format!("Base + update {}", format_title_version(ver))
+                } else {
+                    "Base game".to_string()
+                };
+                items.push(OutputItem {
+                    title: format!("Title {tid}"),
+                    subtitle,
+                    path: PathBuf::from(folder_str),
+                    is_dlc,
+                });
             }
         }
     }
@@ -234,10 +233,10 @@ impl UnpackerApp {
         if let Some(idx) = parse_unpack_index(line) {
             self.active_unpack_index = Some(idx);
         }
-        if let Some(stage) = detect_stage_from_log(line) {
-            if stage >= self.current_stage {
-                self.current_stage = stage;
-            }
+        if let Some(stage) = detect_stage_from_log(line)
+            && stage >= self.current_stage
+        {
+            self.current_stage = stage;
         }
         if !self.log_buffer.is_empty() {
             self.log_buffer.push('\n');
@@ -268,10 +267,10 @@ impl UnpackerApp {
         if let Some(idx) = parse_unpack_index(&event.stage) {
             self.active_unpack_index = Some(idx);
         }
-        if let Some(stage) = detect_stage_from_progress(&event.stage, &event.current) {
-            if stage >= self.current_stage {
-                self.current_stage = stage;
-            }
+        if let Some(stage) = detect_stage_from_progress(&event.stage, &event.current)
+            && stage >= self.current_stage
+        {
+            self.current_stage = stage;
         }
 
         let Some(total) = event.total else {
@@ -366,7 +365,10 @@ impl UnpackerApp {
                     },
                     format!("Choose {only} before extracting."),
                 ),
-                [a, b] => ("Missing paths", format!("Choose {a} and {b} before extracting.")),
+                [a, b] => (
+                    "Missing paths",
+                    format!("Choose {a} and {b} before extracting."),
+                ),
                 _ => (
                     "Missing paths",
                     "Choose NSTool executable, prod.keys, and an output folder before extracting."
@@ -396,6 +398,7 @@ impl UnpackerApp {
 
         self.last_run_entries = analyze_nsp_entries(&inputs, &self.nup_cache);
         self.screen = AppScreen::Extracting;
+        self.invalidate_resume_cache();
         self.running = true;
         self.cancelled.store(false, Ordering::SeqCst);
         self.indeterminate = true;
@@ -451,8 +454,10 @@ impl UnpackerApp {
         });
 
         let window_handle = window.window_handle();
+        let cancelled_for_ui = self.cancelled.clone();
         cx.spawn(async move |this, cx| {
             let mut finished = false;
+            let mut received_terminal = false;
             while !finished {
                 let mut batch = Vec::new();
                 loop {
@@ -495,7 +500,9 @@ impl UnpackerApp {
                                         app.pending_session = None;
                                         app.persist_config(cx);
                                         app.screen = AppScreen::Finished;
+                                        app.invalidate_resume_cache();
                                         finished = true;
+                                        received_terminal = true;
                                         let done_msg = format!(
                                             "Done in {}",
                                             format_duration_secs(app.elapsed_secs)
@@ -513,7 +520,9 @@ impl UnpackerApp {
                                         app.failed_stage = Some(app.current_stage);
                                         app.last_error = detail.clone();
                                         app.screen = AppScreen::Failed;
+                                        app.invalidate_resume_cache();
                                         finished = true;
+                                        received_terminal = true;
                                         app.push_log_line(&detail);
                                         log_dirty = true;
                                     }
@@ -526,8 +535,33 @@ impl UnpackerApp {
                         });
                     });
                     if update_res.is_err() {
+                        cancelled_for_ui.store(true, Ordering::SeqCst);
                         break;
                     }
+                }
+
+                if finished && !received_terminal {
+                    let _ = window_handle.update(cx, |_, _window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.running {
+                                let detail = "Extraction worker stopped unexpectedly.".to_string();
+                                app.running = false;
+                                app.indeterminate = false;
+                                app.elapsed_secs =
+                                    app.run_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                                app.failed_stage = Some(app.current_stage);
+                                app.last_error = detail.clone();
+                                app.screen = AppScreen::Failed;
+                                app.invalidate_resume_cache();
+                                app.push_log_line(&detail);
+                                if app.log_auto_follow {
+                                    app.log_scroll_handle.scroll_to_bottom();
+                                }
+                                cx.notify();
+                            }
+                        });
+                    });
+                    break;
                 }
 
                 if !finished {
