@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui_kit::*;
-use nx_extract::extractor::is_nup_path;
-use nx_extract::nup::{NupContainer, NupPackageKind};
+use nxtract_core::extractor::is_nup_path;
+use nxtract_core::nup::{NupContainer, NupPackageKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NspKind {

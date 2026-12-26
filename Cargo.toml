@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/nx-extract"]
+members = [".", "crates/nxtract-core"]
 resolver = "2"
 
 [workspace.package]
@@ -19,7 +19,7 @@ repository.workspace = true
 [dependencies]
 dirs = "6"
 gpui-kit = "1.0"
-nx-extract = { path = "crates/nx-extract" }
+nxtract-core = { path = "crates/nxtract-core" }
 serde_json = "1"
 
 [target.'cfg(windows)'.build-dependencies]

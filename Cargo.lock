@@ -4404,7 +4404,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "nx-extract"
+name = "nxtract"
+version = "0.0.5"
+dependencies = [
+ "dirs 6.0.0",
+ "gpui-kit",
+ "nxtract-core",
+ "serde_json",
+ "winresource",
+]
+
+[[package]]
+name = "nxtract-core"
 version = "0.0.5"
 dependencies = [
  "dirs 6.0.0",
@@ -4413,17 +4424,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "zstd",
-]
-
-[[package]]
-name = "nxtract"
-version = "0.0.5"
-dependencies = [
- "dirs 6.0.0",
- "gpui-kit",
- "nx-extract",
- "serde_json",
- "winresource",
 ]
 
 [[package]]
