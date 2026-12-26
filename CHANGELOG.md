@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.6
+
+- Added `.nsz`, `.xci`, and `.xcz` container support with pure-Rust NCZ decompression (both solid zstd streams and `NCZBLOCK` random-access blocks) and key-generation hints when `prod.keys` is outdated.
+- Renamed the core library workspace crate from `nx-extract` to `nxtract-core`.
+- Hardened checkpoint resume: constrained `work_dir` to verified non-symlink `_nsp_work*` children of the output directory, upgraded the checkpoint schema to `v2` with sub-second mtime precision and bounded SHA-256 content sampling, and switched checkpoint writes to atomic temp-file replacement.
+- Hardened NCZ decompression with block-count validation, bounded section/block allocations and per-block zstd decompression, and guaranteed partial `.nca` cleanup on all error paths.
+- Fixed log wheel scrolling, capped extracting/output file list heights, cached UI resume-status checks, and handled unexpected worker disconnects cleanly.
+- Split `src/main.rs` into focused UI modules (`components`, `dialogs`, `screens/`, `ui`, `worker`) and resolved all workspace Clippy and formatting issues.
+
 ## 0.0.5
 
 - Renamed the application and repository from **NSP Unpacker** to **NXtract** with a new borderless **NX** icon and seamless config migration from legacy `nsp-unpacker/config.json`.

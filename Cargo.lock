@@ -4444,7 +4444,7 @@ dependencies = [
 
 [[package]]
 name = "nxtract"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
@@ -4455,7 +4455,7 @@ dependencies = [
 
 [[package]]
 name = "nxtract-core"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "aes 0.8.4",
  "ctr",
