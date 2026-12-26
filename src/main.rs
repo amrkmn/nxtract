@@ -12,14 +12,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _, StyledExt as _,
+    Theme, ThemeMode, TitleBar,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::{DialogDescription, DialogFooter},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
-    scroll::{ScrollableElement as _, Scrollbar},
+    scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex, window_corner_radii,
 };
@@ -94,6 +95,7 @@ struct UnpackerApp {
     log_lines: Vec<String>,
     log_buffer: String,
     log_scroll_handle: ScrollHandle,
+    log_auto_follow: bool,
     log_copied: bool,
     theme_pref: ThemePref,
     running: bool,
@@ -534,6 +536,7 @@ impl UnpackerApp {
             log_lines: Vec::new(),
             log_buffer: String::new(),
             log_scroll_handle: ScrollHandle::new(),
+            log_auto_follow: true,
             log_copied: false,
             theme_pref: initial_theme,
             running: false,
@@ -919,7 +922,7 @@ impl UnpackerApp {
     fn is_log_at_bottom(&self) -> bool {
         let max_y = self.log_scroll_handle.max_offset().y;
         let cur_y = -self.log_scroll_handle.offset().y;
-        max_y <= px(1.0) || (max_y - cur_y) <= px(18.0)
+        max_y <= px(1.0) || (max_y - cur_y) <= px(4.0)
     }
 
     fn push_log_line(&mut self, line: &str) {
@@ -1107,6 +1110,7 @@ impl UnpackerApp {
         self.log_lines.clear();
         self.log_buffer.clear();
         self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.log_auto_follow = true;
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
@@ -1160,8 +1164,10 @@ impl UnpackerApp {
                 if !batch.is_empty() {
                     let update_res = window_handle.update(cx, |_, _window, cx| {
                         let _ = this.update(cx, |app, cx| {
-                            let was_at_bottom = app.is_log_at_bottom();
                             let mut log_dirty = false;
+                            if app.log_scroll_handle.max_offset().y > px(1.0) {
+                                app.log_auto_follow = app.is_log_at_bottom();
+                            }
                             for msg in batch {
                                 match msg {
                                     WorkerMessage::Log(line) => {
@@ -1208,7 +1214,7 @@ impl UnpackerApp {
                                     }
                                 }
                             }
-                            if log_dirty && was_at_bottom {
+                            if log_dirty && app.log_auto_follow {
                                 app.log_scroll_handle.scroll_to_bottom();
                             }
                             cx.notify();
@@ -1262,6 +1268,7 @@ impl UnpackerApp {
             self.log_lines.clear();
             self.log_buffer.clear();
             self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.log_auto_follow = true;
             self.sync_default_output(window, cx);
         }
         cx.notify();
@@ -1426,49 +1433,69 @@ impl UnpackerApp {
                     ),
             )
             .child(
-                div()
-                    .relative()
-                    .h(px(190.0))
-                    .w_full()
-                    .rounded(px(10.0))
-                    .bg(pal.log_bg)
-                    .border_1()
-                    .border_color(pal.divider)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("log-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.log_scroll_handle)
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(pal.text_muted)
-                            .child(if self.log_lines.is_empty() {
-                                div().child("Extraction log will appear here…")
-                            } else {
-                                let mut col = v_flex().w_full();
-                                for line in &self.log_lines {
-                                    col = col.child(div().w_full().child(line.clone()));
+                {
+                    let app_weak = cx.entity().downgrade();
+                    let log_scroll_area = div()
+                        .id("log-scroll")
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .lock_scroll_axis()
+                        .track_scroll(&self.log_scroll_handle)
+                        .child(
+                            v_flex()
+                                .flex_none()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(pal.text_muted)
+                                .child(if self.log_lines.is_empty() {
+                                    div().child("Extraction log will appear here…")
+                                } else {
+                                    let mut col = v_flex().w_full();
+                                    for line in &self.log_lines {
+                                        col = col.child(div().w_full().child(line.clone()));
+                                    }
+                                    col
+                                }),
+                        );
+
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .h(px(190.0))
+                        .w_full()
+                        .rounded(px(10.0))
+                        .bg(pal.log_bg)
+                        .border_1()
+                        .border_color(pal.divider)
+                        .overflow_hidden()
+                        .child(
+                            gpui_kit::base::ScrollBounce::new(
+                                "log-scroll-bounce",
+                                &self.log_scroll_handle,
+                                log_scroll_area,
+                            )
+                            .on_scroll(move |_, cx| {
+                                if let Some(app) = app_weak.upgrade() {
+                                    app.update(cx, |this, _| {
+                                        this.log_auto_follow = this.is_log_at_bottom();
+                                    });
                                 }
-                                col
                             }),
-                    )
-                    .child(Scrollbar::vertical(&self.log_scroll_handle)),
+                        )
+                        .vertical_scrollbar(&self.log_scroll_handle)
+                },
             )
     }
 
     fn render_run_file_card(&self, pal: &UiPalette, failed: bool) -> Div {
-        let mut card = v_flex()
-            .w_full()
-            .rounded(px(14.0))
-            .bg(pal.card_bg)
-            .border_1()
-            .border_color(pal.border)
-            .overflow_hidden();
+        let mut rows_col = v_flex().w_full();
 
         let count = self.last_run_entries.len();
         for (idx, entry) in self.last_run_entries.iter().enumerate() {
@@ -1582,7 +1609,7 @@ impl UnpackerApp {
                 row = row.border_b_1().border_color(pal.divider);
             }
 
-            card = card.child(
+            rows_col = rows_col.child(
                 row.child(icon_svg(icon_path, 16.0, icon_color))
                     .child(
                         div()
@@ -1623,7 +1650,20 @@ impl UnpackerApp {
             );
         }
 
-        card
+        v_flex()
+            .w_full()
+            .rounded(px(14.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .max_h(px(184.0))
+                    .overflow_y_scrollbar()
+                    .id("run-file-list-scroll")
+                    .child(rows_col),
+            )
     }
 
     fn render_ready_body(
@@ -2438,13 +2478,7 @@ impl UnpackerApp {
             format_duration_secs(self.elapsed_secs)
         );
 
-        let mut output_card = v_flex()
-            .w_full()
-            .rounded(px(14.0))
-            .bg(pal.card_bg)
-            .border_1()
-            .border_color(pal.border)
-            .overflow_hidden();
+        let mut output_rows = v_flex().w_full();
 
         let item_count = self.output_items.len();
         for (idx, item) in self.output_items.iter().enumerate() {
@@ -2464,7 +2498,7 @@ impl UnpackerApp {
                 row = row.border_b_1().border_color(pal.divider);
             }
 
-            output_card = output_card.child(
+            output_rows = output_rows.child(
                 row.child(
                     div()
                         .size(px(36.0))
@@ -2545,6 +2579,21 @@ impl UnpackerApp {
                 ),
             );
         }
+
+        let output_card = v_flex()
+            .w_full()
+            .rounded(px(14.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .max_h(px(192.0))
+                    .overflow_y_scrollbar()
+                    .id("output-list-scroll")
+                    .child(output_rows),
+            );
 
         v_flex()
             .w_full()
