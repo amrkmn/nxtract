@@ -63,29 +63,28 @@ pub struct AppConfig {
 ///   - macOS:   `~/Library/Application Support/nxtract/config.json`
 ///   - Windows: `%APPDATA%\nxtract\config.json`
 pub fn config_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let portable = dir.join("config.json");
-            if portable.is_file() {
-                return Some(portable);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let portable = dir.join("config.json");
+        if portable.is_file() {
+            return Some(portable);
         }
     }
     dirs::config_dir().map(|dir| dir.join("nxtract").join("config.json"))
 }
 
 pub fn load_config() -> AppConfig {
-    if let Some(path) = config_path() {
-        if path.is_file() {
-            return load_config_from(&path);
-        }
+    if let Some(path) = config_path()
+        && path.is_file()
+    {
+        return load_config_from(&path);
     }
     // Migrate seamlessly from legacy nsp-unpacker config if present.
     if let Some(legacy) = dirs::config_dir().map(|dir| dir.join("nsp-unpacker").join("config.json"))
+        && legacy.is_file()
     {
-        if legacy.is_file() {
-            return load_config_from(&legacy);
-        }
+        return load_config_from(&legacy);
     }
     AppConfig::default()
 }
@@ -105,8 +104,12 @@ pub fn save_config(config: &AppConfig) {
 
 pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create config directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create config directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;

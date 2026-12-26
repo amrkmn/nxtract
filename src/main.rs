@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, TitleBar, h_flex,
@@ -57,6 +57,14 @@ pub(crate) enum AppScreen {
     Failed,
 }
 
+const RESUME_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct ResumeCache {
+    output: PathBuf,
+    inputs: Vec<PathBuf>,
+    status: ResumeStatus,
+    checked_at: Instant,
+}
 
 struct UnpackerApp {
     screen: AppScreen,
@@ -90,6 +98,7 @@ struct UnpackerApp {
     last_error: String,
     pending_session: Option<(String, Vec<String>)>,
     show_resume_banner: bool,
+    resume_cache: Option<ResumeCache>,
 }
 
 impl Drop for UnpackerApp {
@@ -239,7 +248,57 @@ impl UnpackerApp {
             last_error: String::new(),
             show_resume_banner: pending_session.is_some(),
             pending_session,
+            resume_cache: None,
         }
+    }
+
+    pub(crate) fn invalidate_resume_cache(&mut self) {
+        self.resume_cache = None;
+    }
+
+    fn refresh_resume_cache(&mut self, cx: &App) {
+        let target_output = match self.screen {
+            AppScreen::Ready => {
+                let raw = self.output_input.read(cx).value().trim().to_string();
+                if raw.is_empty() {
+                    self.resume_cache = None;
+                    return;
+                }
+                expand_user_path(&raw)
+            }
+            AppScreen::Failed => match &self.last_output_dir {
+                Some(dir) => dir.clone(),
+                None => {
+                    self.resume_cache = None;
+                    return;
+                }
+            },
+            AppScreen::Extracting | AppScreen::Finished => return,
+        };
+
+        if let Some(ref cached) = self.resume_cache
+            && cached.output == target_output
+            && cached.inputs == self.nsp_paths
+            && cached.checked_at.elapsed() < RESUME_CACHE_TTL
+        {
+            return;
+        }
+
+        let status = check_resumable(&target_output, &self.nsp_paths);
+        self.resume_cache = Some(ResumeCache {
+            output: target_output,
+            inputs: self.nsp_paths.clone(),
+            status,
+            checked_at: Instant::now(),
+        });
+    }
+
+    pub(crate) fn cached_resume_status(&self, output: &Path) -> ResumeStatus {
+        self.resume_cache
+            .as_ref()
+            .filter(|c| c.output == output && c.inputs == self.nsp_paths)
+            .map(|c| c.status)
+            .unwrap_or(ResumeStatus::None)
     }
 
     fn persist_config(&self, cx: &App) {
@@ -275,23 +334,23 @@ impl UnpackerApp {
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let text = path.to_string_lossy().into_owned();
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        target.update(cx, |state, cx| {
-                            state.set_value(text, window, cx);
-                        });
-                        if save_after {
-                            let _ = this.update(cx, |app, cx| {
-                                app.persist_config(cx);
-                                cx.notify();
-                            });
-                        } else {
-                            let _ = this.update(cx, |_, cx| cx.notify());
-                        }
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let text = path.to_string_lossy().into_owned();
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    target.update(cx, |state, cx| {
+                        state.set_value(text, window, cx);
                     });
-                }
+                    if save_after {
+                        let _ = this.update(cx, |app, cx| {
+                            app.persist_config(cx);
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }
+                });
             }
         })
         .detach();
@@ -422,6 +481,7 @@ impl UnpackerApp {
     fn discard_resume_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_resume_banner = false;
         self.pending_session = None;
+        self.invalidate_resume_cache();
         self.nsp_paths.clear();
         self.nup_cache.clear();
         self.last_run_entries.clear();
@@ -435,6 +495,7 @@ impl UnpackerApp {
 
     fn reset_to_ready(&mut self, clear_files: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = AppScreen::Ready;
+        self.invalidate_resume_cache();
         self.failed_stage = None;
         self.last_error.clear();
         if clear_files {
@@ -444,7 +505,7 @@ impl UnpackerApp {
             self.log_lines.clear();
             self.log_buffer.clear();
             self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
-        self.log_auto_follow = true;
+            self.log_auto_follow = true;
             self.sync_default_output(window, cx);
         }
         cx.notify();
@@ -460,6 +521,7 @@ impl UnpackerApp {
 
 impl Render for UnpackerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_resume_cache(cx);
         let pal = UiPalette::for_mode(cx.theme().mode.is_dark());
         let entries = analyze_nsp_entries(&self.nsp_paths, &self.nup_cache);
         let titlebar_icon = app_icon_asset(24.0, window.scale_factor());
@@ -613,12 +675,9 @@ impl Render for UnpackerApp {
                                         .text_color(pal.text)
                                         .child("Drop Switch game files here"),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(pal.text_muted)
-                                        .child("Files or folders containing .nsp / .nsz / .xci / .xcz / .nup"),
-                                ),
+                                .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
+                                    "Files or folders containing .nsp / .nsz / .xci / .xcz / .nup",
+                                )),
                         ),
                 )
             })

@@ -6,9 +6,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use nxtract_core::extractor::{
-    InputBatchKind, ResumeStatus, check_resumable, classify_inputs, expand_user_path,
-};
+use nxtract_core::extractor::{InputBatchKind, ResumeStatus, classify_inputs, expand_user_path};
 
 use crate::components::{build_file_tooltip, build_path_tooltip};
 use crate::ui::{
@@ -73,7 +71,7 @@ impl UnpackerApp {
                 if is_empty {
                     (true, "Empty folder, ready".to_string())
                 } else {
-                    match check_resumable(&p, &self.nsp_paths) {
+                    match self.cached_resume_status(&p) {
                         ResumeStatus::Resumable => (
                             true,
                             "Checkpoint found — will resume from where it stopped".to_string(),
@@ -286,8 +284,7 @@ impl UnpackerApp {
         };
 
         let is_resumable = !output_raw.is_empty()
-            && check_resumable(&expand_user_path(&output_raw), &self.nsp_paths)
-                == ResumeStatus::Resumable;
+            && self.cached_resume_status(&expand_user_path(&output_raw)) == ResumeStatus::Resumable;
         let show_banner = self.show_resume_banner && is_resumable && !entries.is_empty();
         let banner_tip = output_raw.clone();
         let banner_tip_pal = *pal;
@@ -534,10 +531,7 @@ impl UnpackerApp {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(pal.btn_bg).text_color(pal.text_secondary))
                                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                                        style
-                                            .border_color(dz_border)
-                                            .bg(dz_bg)
-                                            .text_color(dz_text)
+                                        style.border_color(dz_border).bg(dz_bg).text_color(dz_text)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_nsp_files(window, cx);

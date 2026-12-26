@@ -4,8 +4,8 @@ use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::ui::{ICON_X, UiPalette, icon_svg};
 use crate::UnpackerApp;
+use crate::ui::{ICON_X, UiPalette, icon_svg};
 
 impl UnpackerApp {
     pub(crate) fn render_failed_body(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {

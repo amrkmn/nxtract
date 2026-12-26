@@ -101,7 +101,12 @@ impl UnpackerApp {
             .child(kind.label())
     }
 
-    pub(crate) fn render_stage_bars(&self, pal: &UiPalette, failed_at: Option<usize>, all_done: bool) -> Div {
+    pub(crate) fn render_stage_bars(
+        &self,
+        pal: &UiPalette,
+        failed_at: Option<usize>,
+        all_done: bool,
+    ) -> Div {
         let labels = ["Unpack & metadata", "ExeFS", "RomFS", "DLC & cleanup"];
         let mut grid = h_flex().w_full().gap_3();
         for (i, label) in labels.iter().enumerate() {
@@ -186,66 +191,64 @@ impl UnpackerApp {
                             .child(copy_label),
                     ),
             )
-            .child(
-                {
-                    let app_weak = cx.entity().downgrade();
-                    let log_scroll_area = div()
-                        .id("log-scroll")
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .lock_scroll_axis()
-                        .track_scroll(&self.log_scroll_handle)
-                        .child(
-                            v_flex()
-                                .flex_none()
-                                .w_full()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(pal.text_muted)
-                                .child(if self.log_lines.is_empty() {
-                                    div().child("Extraction log will appear here…")
-                                } else {
-                                    let mut col = v_flex().w_full();
-                                    for line in &self.log_lines {
-                                        col = col.child(div().w_full().child(line.clone()));
-                                    }
-                                    col
-                                }),
-                        );
-
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .h(px(190.0))
-                        .w_full()
-                        .rounded(px(10.0))
-                        .bg(pal.log_bg)
-                        .border_1()
-                        .border_color(pal.divider)
-                        .overflow_hidden()
-                        .child(
-                            gpui_kit::base::ScrollBounce::new(
-                                "log-scroll-bounce",
-                                &self.log_scroll_handle,
-                                log_scroll_area,
-                            )
-                            .on_scroll(move |_, cx| {
-                                if let Some(app) = app_weak.upgrade() {
-                                    app.update(cx, |this, _| {
-                                        this.log_auto_follow = this.is_log_at_bottom();
-                                    });
+            .child({
+                let app_weak = cx.entity().downgrade();
+                let log_scroll_area = div()
+                    .id("log-scroll")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .lock_scroll_axis()
+                    .track_scroll(&self.log_scroll_handle)
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(pal.text_muted)
+                            .child(if self.log_lines.is_empty() {
+                                div().child("Extraction log will appear here…")
+                            } else {
+                                let mut col = v_flex().w_full();
+                                for line in &self.log_lines {
+                                    col = col.child(div().w_full().child(line.clone()));
                                 }
+                                col
                             }),
+                    );
+
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .h(px(190.0))
+                    .w_full()
+                    .rounded(px(10.0))
+                    .bg(pal.log_bg)
+                    .border_1()
+                    .border_color(pal.divider)
+                    .overflow_hidden()
+                    .child(
+                        gpui_kit::base::ScrollBounce::new(
+                            "log-scroll-bounce",
+                            &self.log_scroll_handle,
+                            log_scroll_area,
                         )
-                        .vertical_scrollbar(&self.log_scroll_handle)
-                },
-            )
+                        .on_scroll(move |_, cx| {
+                            if let Some(app) = app_weak.upgrade() {
+                                app.update(cx, |this, _| {
+                                    this.log_auto_follow = this.is_log_at_bottom();
+                                });
+                            }
+                        }),
+                    )
+                    .vertical_scrollbar(&self.log_scroll_handle)
+            })
     }
 
     pub(crate) fn render_run_file_card(&self, pal: &UiPalette, failed: bool) -> Div {
@@ -298,9 +301,13 @@ impl UnpackerApp {
                     if self.current_stage == 0 {
                         // Stage 1: Unpacking NSP containers & reading metadata
                         match self.active_unpack_index {
-                            Some(active) if idx < active => {
-                                (ICON_CHECK_CIRCLE, pal.success, "Unpacked", pal.success, None)
-                            }
+                            Some(active) if idx < active => (
+                                ICON_CHECK_CIRCLE,
+                                pal.success,
+                                "Unpacked",
+                                pal.success,
+                                None,
+                            ),
                             Some(active) if idx == active => (
                                 ICON_LOADER,
                                 pal.progress,
