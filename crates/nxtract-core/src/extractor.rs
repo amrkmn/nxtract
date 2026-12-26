@@ -248,7 +248,7 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputBatchKind {
     Empty,
-    NspOnly,
+    SwitchPackages,
     NupOnly,
     Mixed,
     Unsupported,
@@ -259,6 +259,35 @@ pub fn is_nsp_path(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("nsp"))
         .unwrap_or(false)
+}
+
+pub fn is_nsz_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("nsz"))
+        .unwrap_or(false)
+}
+
+pub fn is_xci_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("xci"))
+        .unwrap_or(false)
+}
+
+pub fn is_xcz_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("xcz"))
+        .unwrap_or(false)
+}
+
+pub fn is_xci_container_path(path: &Path) -> bool {
+    is_xci_path(path) || is_xcz_path(path)
+}
+
+pub fn is_switch_package_path(path: &Path) -> bool {
+    is_nsp_path(path) || is_nsz_path(path) || is_xci_path(path) || is_xcz_path(path)
 }
 
 pub fn is_nup_path(path: &Path) -> bool {
@@ -272,19 +301,19 @@ pub fn classify_inputs(inputs: &[PathBuf]) -> InputBatchKind {
     if inputs.is_empty() {
         return InputBatchKind::Empty;
     }
-    let mut has_nsp = false;
+    let mut has_switch_pkg = false;
     let mut has_nup = false;
     for path in inputs {
-        if is_nsp_path(path) {
-            has_nsp = true;
+        if is_switch_package_path(path) {
+            has_switch_pkg = true;
         } else if is_nup_path(path) {
             has_nup = true;
         } else {
             return InputBatchKind::Unsupported;
         }
     }
-    match (has_nsp, has_nup) {
-        (true, false) => InputBatchKind::NspOnly,
+    match (has_switch_pkg, has_nup) {
+        (true, false) => InputBatchKind::SwitchPackages,
         (false, true) => InputBatchKind::NupOnly,
         (true, true) => InputBatchKind::Mixed,
         (false, false) => InputBatchKind::Empty,
@@ -395,12 +424,11 @@ pub fn newest(titles: Vec<Title>) -> Vec<Title> {
     selected.into_values().collect()
 }
 
-pub fn tree_files(text: &str, partition: Option<u32>) -> Result<Vec<PathBuf>, String> {
+pub fn tree_files(text: &str, partition: Option<&str>) -> Result<Vec<PathBuf>, String> {
     let mut active = false;
     let mut root_seen = false;
     let mut directories: Vec<(usize, String)> = Vec::new();
     let mut files = Vec::new();
-    let partition_str = partition.map(|p| p.to_string());
 
     for line in text.lines() {
         if is_tree_header(line) {
@@ -438,8 +466,8 @@ pub fn tree_files(text: &str, partition: Option<u32>) -> Result<Vec<PathBuf>, St
         }
         let mut parts: Vec<&str> = directories.iter().map(|(_, d)| d.as_str()).collect();
         parts.push(trimmed);
-        if let Some(ref p_str) = partition_str {
-            if parts.first().copied() != Some(p_str.as_str()) {
+        if let Some(p_str) = partition {
+            if parts.first().copied() != Some(p_str) {
                 continue;
             }
             parts.remove(0);
@@ -536,11 +564,62 @@ impl FileProgress {
     }
 }
 
+pub fn parse_nca_key_generation(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Key Generation:") {
+            let token = rest.split_whitespace().next()?;
+            if let Ok(val) = token.parse::<u32>() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_max_key_generation_from_keys_str(raw: &str) -> Option<u32> {
+    let mut max_idx: Option<u32> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key_name, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_name = key_name.trim();
+        let hex_suffix = key_name
+            .strip_prefix("master_key_")
+            .or_else(|| key_name.strip_prefix("key_area_key_application_"));
+        if let Some(hex) = hex_suffix {
+            if let Ok(idx) = u32::from_str_radix(hex, 16) {
+                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+            }
+        }
+    }
+    max_idx.map(|idx| idx.saturating_add(1))
+}
+
+pub fn max_key_generation_in_keys(keys_path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(keys_path).ok()?;
+    parse_max_key_generation_from_keys_str(&raw)
+}
+
 pub fn validate_nstool_output(
     exit_code: Option<i32>,
     text: &str,
     source_name: &str,
     partition: bool,
+) -> Result<(), String> {
+    validate_nstool_output_with_keys(exit_code, text, source_name, partition, None)
+}
+
+pub fn validate_nstool_output_with_keys(
+    exit_code: Option<i32>,
+    text: &str,
+    source_name: &str,
+    partition: bool,
+    keys_path: Option<&Path>,
 ) -> Result<(), String> {
     let lower = text.to_ascii_lowercase();
     let failed_partition = has_unreadable_partition(&lower);
@@ -558,12 +637,35 @@ pub fn validate_nstool_output(
                     && !has_long_hex(line)
             })
             .collect();
-        let detail = if safe_lines.is_empty() {
+        let mut detail = if safe_lines.is_empty() {
             "Check keys, tickets, source files, and free disk space.".to_string()
         } else {
             let start = safe_lines.len().saturating_sub(6);
             safe_lines[start..].join("\n")
         };
+
+        if failed_partition && lower.contains("aes-ctr key was not determined") {
+            if let Some(req_kg) = parse_nca_key_generation(text) {
+                let req_idx = req_kg.saturating_sub(1);
+                let hint = match keys_path.and_then(max_key_generation_in_keys) {
+                    Some(max_kg) if req_kg > max_kg => {
+                        let max_idx = max_kg.saturating_sub(1);
+                        format!(
+                            "Hint: prod.keys only supports up to Key Generation {max_kg} (master_key_{max_idx:02x}), but {source_name} requires Key Generation {req_kg} (master_key_{req_idx:02x}). Update prod.keys and retry."
+                        )
+                    }
+                    Some(_) => format!(
+                        "Hint: {source_name} uses Key Generation {req_kg} (master_key_{req_idx:02x}), which is present in prod.keys — a matching title ticket (.tik) may be missing."
+                    ),
+                    None => format!(
+                        "Hint: {source_name} requires Key Generation {req_kg} (master_key_{req_idx:02x}). Check prod.keys and title tickets."
+                    ),
+                };
+                detail.push('\n');
+                detail.push_str(&hint);
+            }
+        }
+
         let code_display = exit_code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".to_string());
@@ -720,7 +822,7 @@ impl ToolRunner for RealRunner {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| source.display().to_string());
-        validate_nstool_output(status.code(), &text, &source_name, partition)?;
+        validate_nstool_output_with_keys(status.code(), &text, &source_name, partition, Some(keys))?;
 
         if cancelled.load(Ordering::SeqCst) {
             return Err("Cancelled. Partial output and working files were retained.".to_string());
@@ -800,23 +902,24 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
         destination: &Path,
         stage: &str,
         base_args: &[String],
-        number: Option<u32>,
+        virtual_path: Option<&str>,
+        is_nca_partition: bool,
     ) -> Result<(), String> {
         (self.progress)(ProgressEvent::indeterminate(format!(
             "Counting files: {stage}"
         )));
         let mut list_args = base_args.to_vec();
         list_args.push("--fstree".to_string());
-        let listing = self.run_tool(&list_args, source, number.is_some(), &mut || {})?;
-        let files = tree_files(&listing, number)?;
+        let listing = self.run_tool(&list_args, source, is_nca_partition, &mut || {})?;
+        let files = tree_files(&listing, virtual_path)?;
         if files.is_empty() {
             return Err(format!("No extractable files found for {stage}."));
         }
 
         let mut extract_args = base_args.to_vec();
         extract_args.push("-x".to_string());
-        if let Some(n) = number {
-            extract_args.push(format!("/{n}"));
+        if let Some(vp) = virtual_path {
+            extract_args.push(format!("/{vp}"));
         }
         extract_args.push(destination.to_string_lossy().into_owned());
 
@@ -830,7 +933,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             &self.tickets,
             &extract_args,
             source,
-            number.is_some(),
+            is_nca_partition,
             &self.cancelled,
             &mut || tracker.poll(&mut self.progress),
         )?;
@@ -871,7 +974,15 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let stage = format!("{label} - {parent_name}");
-        self.extract_files(&content.path, destination, &stage, &args, Some(number))?;
+        let part_str = number.to_string();
+        self.extract_files(
+            &content.path,
+            destination,
+            &stage,
+            &args,
+            Some(part_str.as_str()),
+            true,
+        )?;
 
         if !has_any_file(destination) {
             return Err(format!(
@@ -885,18 +996,17 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
     pub fn extract(&mut self, inputs: &[PathBuf]) -> Result<(), String> {
         match classify_inputs(inputs) {
             InputBatchKind::Empty => {
-                return Err("Choose at least one .nsp or .nup file.".to_string());
+                return Err("Choose at least one .nsp, .nsz, .xci, .xcz, or .nup file.".to_string());
             }
             InputBatchKind::Mixed => {
                 return Err(
-                    "Cannot mix .nsp and .nup files in the same extraction run. Extract them separately."
+                    "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run. Extract them separately."
                         .to_string(),
                 );
             }
             InputBatchKind::Unsupported => {
                 return Err(
-                    "All inputs must be .nsp or .nup files (compressed .nsz files are unsupported)."
-                        .to_string(),
+                    "All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.".to_string(),
                 );
             }
             InputBatchKind::NupOnly => {
@@ -909,7 +1019,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                     &mut self.progress,
                 );
             }
-            InputBatchKind::NspOnly => {}
+            InputBatchKind::SwitchPackages => {}
         }
         for path in std::iter::once(&self.tool)
             .chain(std::iter::once(&self.keys))
@@ -936,7 +1046,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                         state = Some(existing);
                     } else {
                         return Err(
-                            "This folder has an incomplete extraction for different NSP files. Choose an empty folder or clear it first."
+                            "This folder has an incomplete extraction for different game files. Choose an empty folder or clear it first."
                                 .to_string(),
                         );
                     }
@@ -977,7 +1087,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
         self.work = Some(work_dir.clone());
 
         (self.log)(
-            "Extracting NSP containers. Keep enough free space for NCAs and final files."
+            "Extracting Switch containers. Keep enough free space for NCAs and final files."
                 .to_string(),
         );
 
@@ -988,21 +1098,99 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| source.display().to_string());
-            let folder = work_dir.join(format!("nsp-{i}"));
-            if state.unpacked_nsps.contains(&i) && folder.is_dir() {
+            let folder = work_dir.join(format!("pkg-{i}"));
+            // Also accept legacy `nsp-{i}` folder name when resuming older checkpoints.
+            let legacy_folder = work_dir.join(format!("nsp-{i}"));
+            if state.unpacked_nsps.contains(&i) && (folder.is_dir() || legacy_folder.is_dir()) {
                 (self.log)(format!(
                     "[{i}/{}] Skipping already unpacked {name}",
                     inputs.len()
                 ));
-                folders.push(folder);
+                folders.push(if folder.is_dir() { folder } else { legacy_folder });
                 continue;
             }
             if folder.exists() {
                 let _ = fs::remove_dir_all(&folder);
             }
+            let fmt_label = source
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_uppercase())
+                .unwrap_or_else(|| "PKG".to_string());
+            let virtual_path = if is_xci_container_path(source) {
+                Some("secure")
+            } else {
+                None
+            };
             (self.log)(format!("[{i}/{}] Unpacking {name}", inputs.len()));
-            let stage = format!("NSP {i}/{} - {name}", inputs.len());
-            self.extract_files(source, &folder, &stage, &[], None)?;
+            let stage = format!("{fmt_label} {i}/{} - {name}", inputs.len());
+            self.extract_files(source, &folder, &stage, &[], virtual_path, false)?;
+
+            // Decompress any .ncz files unpacked from .nsz / .xcz containers into .nca files.
+            let unpacked_files = collect_files_recursive(&folder)?;
+            let ncz_files: Vec<PathBuf> = unpacked_files
+                .iter()
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("ncz"))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if !ncz_files.is_empty() {
+                // Early key-generation check on .cnmt.nca before spending time decompressing .ncz files.
+                let probe_args = vec!["--fstree".to_string()];
+                for cnmt_nca in unpacked_files.iter().filter(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase().ends_with(".cnmt.nca"))
+                        .unwrap_or(false)
+                }) {
+                    self.run_tool(&probe_args, cnmt_nca, true, &mut || {})?;
+                }
+            }
+            for (ncz_idx, ncz_path) in ncz_files.iter().enumerate() {
+                self.check_cancelled()?;
+                let ncz_name = ncz_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| ncz_path.display().to_string());
+                let nca_path = ncz_path.with_extension("nca");
+                (self.log)(format!(
+                    "  Decompressing NCZ ({}/{}): {ncz_name}",
+                    ncz_idx + 1,
+                    ncz_files.len()
+                ));
+                let decomp_stage = format!(
+                    "Decompressing NCZ {}/{} - {name}",
+                    ncz_idx + 1,
+                    ncz_files.len()
+                );
+                let mut last_pct = usize::MAX;
+                let progress = &mut self.progress;
+                crate::ncz::decompress_ncz(ncz_path, &nca_path, &self.cancelled, |done, total| {
+                    let total_mb = ((total / (1024 * 1024)).max(1)) as usize;
+                    let done_mb = ((done / (1024 * 1024)) as usize).min(total_mb);
+                    let pct = if total > 0 {
+                        ((done.saturating_mul(100)) / total) as usize
+                    } else {
+                        0
+                    };
+                    if pct != last_pct {
+                        last_pct = pct;
+                        progress(ProgressEvent::determinate(
+                            decomp_stage.clone(),
+                            done_mb,
+                            total_mb,
+                            ncz_name.clone(),
+                            done,
+                        ));
+                    }
+                })?;
+                let _ = fs::remove_file(ncz_path);
+            }
+
             state.unpacked_nsps.push(i);
             save_state(&self.output, &state)?;
             folders.push(folder);
@@ -1089,7 +1277,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
         for &app_id in patches.keys() {
             if !bases.contains_key(&app_id) {
                 return Err(format!(
-                    "Update for {app_id:016X} needs its base-game NSP. Add it and retry."
+                    "Update for {app_id:016X} needs its base-game package. Add it and retry."
                 ));
             }
         }
@@ -1391,11 +1579,23 @@ mod tests {
             }
             self.calls.push((args.to_vec(), source.to_path_buf()));
             let source_name = source.file_name().unwrap().to_string_lossy().into_owned();
+            let ext = source
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
             if args.iter().any(|a| a == "--fstree") {
-                if source.extension().and_then(|e| e.to_str()) == Some("nsp") {
+                if matches!(ext.as_deref(), Some("nsp" | "nsz")) {
                     let (_, cid) = &self.specs[&source_name];
+                    let data_ext = if ext.as_deref() == Some("nsz") { "ncz" } else { "nca" };
                     return Ok(format!(
-                        "[PFS0/Tree]\n pfs:/\n  {cid}.nca\n  {cid}.cnmt.nca\n  {cid}.tik\n"
+                        "[PFS0/Tree]\n pfs:/\n  {cid}.{data_ext}\n  {cid}.cnmt.nca\n  {cid}.tik\n"
+                    ));
+                }
+                if matches!(ext.as_deref(), Some("xci" | "xcz")) {
+                    let (_, cid) = &self.specs[&source_name];
+                    let data_ext = if ext.as_deref() == Some("xcz") { "ncz" } else { "nca" };
+                    return Ok(format!(
+                        "[PartitionFs/Tree]\n gamecard:/\n  update/\n   ignored_fw.nca\n  secure/\n   {cid}.{data_ext}\n   {cid}.cnmt.nca\n   {cid}.tik\n"
                     ));
                 }
                 let is_dlc = self
@@ -1409,9 +1609,25 @@ mod tests {
             }
             let target = PathBuf::from(args.last().unwrap());
             fs::create_dir_all(&target).unwrap();
-            if source.extension().and_then(|e| e.to_str()) == Some("nsp") {
+            if matches!(ext.as_deref(), Some("nsp" | "nsz" | "xci" | "xcz")) {
                 let (blob, cid) = &self.specs[&source_name];
-                File::create(target.join(format!("{cid}.nca"))).unwrap();
+                if matches!(ext.as_deref(), Some("nsz" | "xcz")) {
+                    // Build a minimal valid solid NCZ fixture (0x4000 header + NCZSECTN + zstd)
+                    let mut ncz = vec![0u8; crate::ncz::NCA_HEADER_SIZE];
+                    ncz.extend_from_slice(b"NCZSECTN");
+                    ncz.extend_from_slice(&1u64.to_le_bytes());
+                    ncz.extend_from_slice(&(crate::ncz::NCA_HEADER_SIZE as u64).to_le_bytes());
+                    ncz.extend_from_slice(&64u64.to_le_bytes());
+                    ncz.extend_from_slice(&1u64.to_le_bytes()); // plaintext
+                    ncz.extend_from_slice(&0u64.to_le_bytes());
+                    ncz.extend_from_slice(&[0u8; 16]);
+                    ncz.extend_from_slice(&[0u8; 16]);
+                    let comp = zstd::bulk::compress(&[0x55u8; 64], 1).unwrap();
+                    ncz.extend_from_slice(&comp);
+                    fs::write(target.join(format!("{cid}.ncz")), ncz).unwrap();
+                } else {
+                    File::create(target.join(format!("{cid}.nca"))).unwrap();
+                }
                 fs::write(target.join(format!("{cid}.cnmt.nca")), blob).unwrap();
                 File::create(target.join(format!("{cid}.tik"))).unwrap();
             } else if source_name.ends_with(".cnmt.nca") {
@@ -1502,7 +1718,7 @@ mod tests {
         let update = runner.add(tmp.path(), "update.nsp", 0x1800, 0x81, 0);
         let mut ext = make_extractor(tmp.path(), runner);
         let err = ext.extract(&[update]).unwrap_err();
-        assert!(err.contains("base-game NSP"), "got: {err}");
+        assert!(err.contains("base-game package"), "got: {err}");
         assert!(ext.work.as_ref().unwrap().exists());
     }
 
@@ -1587,7 +1803,7 @@ mod tests {
     fn test_tree_files_and_validation() {
         let tree = "[NCA Header]\n  Content Type: Program\n[ContentArchive/Tree]\n program:/\n  0/\n   main\n   main.npdm\n  1/\n   DATA0.bin\n   a file with spaces.bin\n   patch4/\n    nested.bin\n[ContentArchive/Extract]\nSaving ignored.bin...\n";
         assert_eq!(
-            tree_files(tree, Some(1)).unwrap(),
+            tree_files(tree, Some("1")).unwrap(),
             vec![
                 PathBuf::from("DATA0.bin"),
                 PathBuf::from("a file with spaces.bin"),
@@ -1595,8 +1811,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            tree_files(tree, Some(0)).unwrap(),
+            tree_files(tree, Some("0")).unwrap(),
             vec![PathBuf::from("main"), PathBuf::from("main.npdm")]
+        );
+        let xci_tree = "[PartitionFs/Tree]\n gamecard:/\n  update/\n   fw.nca\n  secure/\n   game.nca\n   game.cnmt.nca\n";
+        assert_eq!(
+            tree_files(xci_tree, Some("secure")).unwrap(),
+            vec![PathBuf::from("game.nca"), PathBuf::from("game.cnmt.nca")]
         );
         assert_eq!(
             tree_files(tree, None).unwrap().last().unwrap(),
@@ -1692,8 +1913,14 @@ mod tests {
     fn test_classify_inputs_and_mixed_rejection() {
         assert_eq!(classify_inputs(&[]), InputBatchKind::Empty);
         assert_eq!(
-            classify_inputs(&[PathBuf::from("a.nsp"), PathBuf::from("b.NSP")]),
-            InputBatchKind::NspOnly
+            classify_inputs(&[
+                PathBuf::from("a.nsp"),
+                PathBuf::from("b.NSP"),
+                PathBuf::from("c.nsz"),
+                PathBuf::from("d.xci"),
+                PathBuf::from("e.XCZ"),
+            ]),
+            InputBatchKind::SwitchPackages
         );
         assert_eq!(
             classify_inputs(&[PathBuf::from("a.nup"), PathBuf::from("b.NUP")]),
@@ -1704,7 +1931,11 @@ mod tests {
             InputBatchKind::Mixed
         );
         assert_eq!(
-            classify_inputs(&[PathBuf::from("a.nsz")]),
+            classify_inputs(&[PathBuf::from("a.xci"), PathBuf::from("b.nup")]),
+            InputBatchKind::Mixed
+        );
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("a.zip")]),
             InputBatchKind::Unsupported
         );
 
@@ -1725,6 +1956,72 @@ mod tests {
             |_| {},
         );
         let err = extractor.extract(&[nsp, nup]).unwrap_err();
-        assert!(err.contains("Cannot mix .nsp and .nup"));
+        assert!(err.contains("Cannot mix .nup"));
+    }
+
+    #[test]
+    fn test_xci_base_with_nsz_update_and_xcz_dlc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = FakeRunner::new();
+        let base = runner.add(tmp.path(), "base.xci", 0x1000, 0x80, 0);
+        let update = runner.add(tmp.path(), "update.nsz", 0x1800, 0x81, 2);
+        let dlc = runner.add(tmp.path(), "dlc.xcz", 0x2001, 0x82, 0);
+        let mut ext = make_extractor(tmp.path(), runner);
+        ext.extract(&[base, update, dlc]).unwrap();
+
+        assert!(ext.output.join("exefs/main").is_file());
+        assert!(ext.output.join("romfs/synthetic.bin").is_file());
+        assert!(ext
+            .output
+            .join("DLC/0000000000002001/romfs/synthetic.bin")
+            .is_file());
+        // Verify XCI and XCZ used -x /secure
+        let secure_calls = ext
+            .runner
+            .calls
+            .iter()
+            .filter(|(a, _)| a.iter().any(|x| x == "/secure"))
+            .count();
+        assert_eq!(secure_calls, 2);
+    }
+
+    #[test]
+    fn test_key_generation_detection_and_hints() {
+        let nstool_out = "[NCA Header]\n  Format Type:     NCA3\n  Key Generation:  22\n  SdkAddon Ver.:   22.2.0\n[WARNING] NCA Partition 0 not readable. (AES-CTR Key was not determined)\n";
+        assert_eq!(parse_nca_key_generation(nstool_out), Some(22));
+        assert_eq!(
+            parse_max_key_generation_from_keys_str(
+                "master_key_00 = 00\nmaster_key_12 = 12\nkey_area_key_application_12 = 12\n"
+            ),
+            Some(19)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let old_keys = tmp.path().join("old_prod.keys");
+        fs::write(&old_keys, "master_key_12 = 00\n").unwrap();
+        let err_old = validate_nstool_output_with_keys(
+            Some(0),
+            nstool_out,
+            "meta.cnmt.nca",
+            true,
+            Some(&old_keys),
+        )
+        .unwrap_err();
+        assert!(err_old.contains("Key Generation 19 (master_key_12)"), "got: {err_old}");
+        assert!(err_old.contains("Key Generation 22 (master_key_15)"), "got: {err_old}");
+        assert!(err_old.contains("Update prod.keys"), "got: {err_old}");
+
+        let new_keys = tmp.path().join("new_prod.keys");
+        fs::write(&new_keys, "master_key_16 = 00\n").unwrap();
+        let err_new = validate_nstool_output_with_keys(
+            Some(0),
+            nstool_out,
+            "prog.nca",
+            true,
+            Some(&new_keys),
+        )
+        .unwrap_err();
+        assert!(err_new.contains("present in prod.keys"), "got: {err_new}");
+        assert!(err_new.contains("title ticket (.tik)"), "got: {err_new}");
     }
 }

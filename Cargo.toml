@@ -12,7 +12,7 @@ repository = "https://github.com/amrkmn/nxtract"
 name = "nxtract"
 version.workspace = true
 edition.workspace = true
-description = "Cross-platform GPUI desktop app to extract RomFS and ExeFS from Nintendo Switch NSP and NUP files."
+description = "Cross-platform GPUI desktop app to extract RomFS and ExeFS from Nintendo Switch NSP, NSZ, XCI, XCZ, and NUP files."
 license.workspace = true
 repository.workspace = true
 

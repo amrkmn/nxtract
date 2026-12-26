@@ -1,6 +1,6 @@
 # NXtract
 
-A desktop app for unpacking Nintendo Switch `.nsp` (using [NSTool](https://github.com/jakcron/nstool)) and `.nup` (pure Rust, no keys required) files into RomFS and ExeFS. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux, macOS, and Windows.
+A desktop app for unpacking Nintendo Switch `.nsp`, `.nsz`, `.xci`, `.xcz` (using [NSTool](https://github.com/jakcron/nstool), with built-in pure-Rust `.ncz` decompression) and `.nup` (pure Rust, no keys required) files into RomFS and ExeFS. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux, macOS, and Windows.
 
 > This is an independent Rust rewrite inspired by [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker). It is not affiliated with the original author.
 
@@ -17,7 +17,7 @@ Place `nstool` (`nstool.exe` on Windows) next to the app or `.AppImage`, on your
 ## Usage
 
 1. Check the **Tools ready** bar. The app looks for `nstool` and `prod.keys` automatically, or you can set them in **Change tools**.
-2. Add your `.nsp` files with **Add files**, **Paste paths**, or drag-and-drop. You can mix base games, updates, and DLC together. The newest update is applied automatically, and DLC stays separate.
+2. Add your `.nsp`, `.nsz`, `.xci`, `.xcz`, or `.nup` files with **Add files**, **Paste paths**, or drag-and-drop. You can mix `.nsp`, `.nsz`, `.xci`, and `.xcz` base games, updates, and DLC together. The newest update is applied automatically, and DLC stays separate.
 3. Hover any file row to see its full path.
 4. Pick a new or empty **Output folder** and click **Extract**.
 5. When done, click **Open folder** to view the files or **Copy log** to copy the log.
@@ -49,10 +49,11 @@ output/
 Multiple base games go into `<title-id>/` folders. Extra program NCAs go under `programs/<index>/`, and multi-NCA DLCs go under `content-<index>/romfs/`. Entitlement-only DLCs are logged without stopping the run.
 
 Notes:
-- `.nsp` and `.nup` files are supported (not `.nsz`). `.nsp` and `.nup` files cannot be mixed in the same run.
+- `.nsp`, `.nsz`, `.xci`, `.xcz`, and `.nup` files are supported. `.nsp`/`.nsz`/`.xci`/`.xcz` files can be mixed together in one run, while `.nup` files must be extracted separately.
+- `.nsz` and `.xcz` NCZ payloads are decompressed in pure Rust (both solid and block-compressed) before extracting RomFS/ExeFS via `nstool`.
 - `.nup` extraction is pure Rust and requires neither `nstool` nor `prod.keys`.
-- Updates require their matching base game for `.nsp`. DLCs can be unpacked alone.
-- Keep enough free space for both temporary NCAs and the final files.
+- Updates require their matching base game. DLCs can be unpacked alone.
+- Keep enough free space for temporary NCAs and the final files.
 
 ## Building from source
 

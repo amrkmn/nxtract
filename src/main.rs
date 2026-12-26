@@ -30,7 +30,7 @@ use nxtract_core::config::{AppConfig, ThemePref, load_config, save_config};
 use nxtract_core::extractor::{
     APP_NAME, APP_VERSION, Extractor, InputBatchKind, NSTOOL_CREDIT, ProgressEvent, RealRunner,
     ResumeStatus, check_resumable, classify_inputs, detect_nstool, detect_prod_keys,
-    expand_user_path, is_nsp_path, is_nup_path, parse_nsp_paths,
+    expand_user_path, is_nup_path, is_switch_package_path, parse_nsp_paths,
 };
 
 use ui_helpers::{
@@ -281,6 +281,8 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
     {
         Some(1)
     } else if trimmed.starts_with("Extracting NSP ")
+        || trimmed.starts_with("Extracting Switch ")
+        || trimmed.starts_with("Decompressing NCZ")
         || trimmed.starts_with("Reading title metadata")
         || trimmed.starts_with("Opened ")
         || trimmed.starts_with("[NUP]")
@@ -313,7 +315,16 @@ fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
     {
         Some(1)
     } else if trimmed.starts_with("NSP ")
+        || trimmed.starts_with("NSZ ")
+        || trimmed.starts_with("XCI ")
+        || trimmed.starts_with("XCZ ")
+        || trimmed.starts_with("PKG ")
         || trimmed.starts_with("Counting files: NSP ")
+        || trimmed.starts_with("Counting files: NSZ ")
+        || trimmed.starts_with("Counting files: XCI ")
+        || trimmed.starts_with("Counting files: XCZ ")
+        || trimmed.starts_with("Counting files: PKG ")
+        || trimmed.starts_with("Decompressing NCZ")
         || trimmed.starts_with("Reading metadata")
         || trimmed.starts_with("Reading NUP TOC")
     {
@@ -324,16 +335,22 @@ fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
 }
 
 fn parse_unpack_index(text: &str) -> Option<usize> {
-    // Matches "[3/4] Unpacking ..." or "NSP 3/4 - ..."
+    // Matches "[3/4] Unpacking ..." or "NSP/NSZ/XCI/XCZ 3/4 - ..."
     if let Some(rest) = text.trim().strip_prefix('[') {
         let slash = rest.find('/')?;
         let n: usize = rest[..slash].parse().ok()?;
         return n.checked_sub(1);
     }
-    let after_nsp = text.trim().strip_prefix("NSP ")
-        .or_else(|| text.trim().strip_prefix("Counting files: NSP "))?;
-    let slash = after_nsp.find('/')?;
-    let n: usize = after_nsp[..slash].parse().ok()?;
+    let trimmed = text.trim();
+    let stripped = trimmed.strip_prefix("Counting files: ").unwrap_or(trimmed);
+    let after_prefix = stripped
+        .strip_prefix("NSP ")
+        .or_else(|| stripped.strip_prefix("NSZ "))
+        .or_else(|| stripped.strip_prefix("XCI "))
+        .or_else(|| stripped.strip_prefix("XCZ "))
+        .or_else(|| stripped.strip_prefix("PKG "))?;
+    let slash = after_prefix.find('/')?;
+    let n: usize = after_prefix[..slash].parse().ok()?;
     n.checked_sub(1)
 }
 
@@ -633,7 +650,7 @@ impl UnpackerApp {
                         .flatten()
                         .map(|e| e.path())
                         .filter(|child| {
-                            child.is_file() && (is_nup_path(child) || is_nsp_path(child))
+                            child.is_file() && (is_nup_path(child) || is_switch_package_path(child))
                         })
                         .collect();
                     sub_files.sort();
@@ -689,7 +706,7 @@ impl UnpackerApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select base, update, DLC .nsp or .nup files".into()),
+            prompt: Some("Select .nsp, .nsz, .xci, .xcz, or .nup files".into()),
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -710,7 +727,7 @@ impl UnpackerApp {
     fn open_paste_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paste_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Paste .nsp or .nup paths here, one per line (quoted paths are accepted)")
+                .placeholder("Paste .nsp, .nsz, .xci, .xcz, or .nup paths here, one per line (quoted paths are accepted)")
         });
         let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -995,7 +1012,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "No game files",
-                    "Add at least one .nsp or .nup file before extracting.",
+                    "Add at least one .nsp, .nsz, .xci, .xcz, or .nup file before extracting.",
                 );
                 return;
             }
@@ -1004,7 +1021,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Mixed file types",
-                    "Cannot mix .nsp and .nup files in the same extraction run. Extract them separately.",
+                    "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run. Extract them separately.",
                 );
                 return;
             }
@@ -1013,14 +1030,14 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Unsupported files",
-                    "All inputs must be .nsp or .nup files (compressed .nsz files are unsupported).",
+                    "All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.",
                 );
                 return;
             }
-            InputBatchKind::NspOnly | InputBatchKind::NupOnly => {}
+            InputBatchKind::SwitchPackages | InputBatchKind::NupOnly => {}
         }
 
-        let requires_nsp_tools = batch_kind == InputBatchKind::NspOnly;
+        let requires_nsp_tools = batch_kind == InputBatchKind::SwitchPackages;
         let mut missing = Vec::new();
         if requires_nsp_tools && tool_raw.trim().is_empty() {
             missing.push("NSTool executable");
@@ -1640,13 +1657,14 @@ impl UnpackerApp {
         } else if tool_ok && keys_ok {
             format!("Tools ready · {tool_name} · prod.keys found")
         } else if !tool_ok && !keys_ok {
-            "Setup needed for .nsp · NSTool and prod.keys not configured (.nup works without them)"
+            "Setup needed for Switch packages · NSTool and prod.keys not configured (.nup works without them)"
                 .to_string()
         } else if !tool_ok {
-            "Setup needed for .nsp · NSTool executable not found (.nup works without it)"
+            "Setup needed for Switch packages · NSTool executable not found (.nup works without it)"
                 .to_string()
         } else {
-            "Setup needed for .nsp · prod.keys not found (.nup works without it)".to_string()
+            "Setup needed for Switch packages · prod.keys not found (.nup works without it)"
+                .to_string()
         };
 
         // Folder status line
@@ -1670,7 +1688,7 @@ impl UnpackerApp {
                         ),
                         ResumeStatus::DifferentInputs => (
                             false,
-                            "Incomplete extraction for different NSP files — choose an empty folder"
+                            "Incomplete extraction for different game files — choose an empty folder"
                                 .to_string(),
                         ),
                         ResumeStatus::None => (
@@ -1694,9 +1712,10 @@ impl UnpackerApp {
             .map(|e| e.version_label.clone());
 
         let files_summary = if entries.is_empty() {
-            "Add .nsp (base, updates, DLC) or .nup files".to_string()
+            "Add .nsp, .nsz, .xci, .xcz (base, updates, DLC) or .nup files".to_string()
         } else if batch_kind == InputBatchKind::Mixed {
-            "Cannot mix .nsp and .nup files in one run — remove one type to continue".to_string()
+            "Cannot mix .nup with .nsp/.nsz/.xci/.xcz in one run — remove one type to continue"
+                .to_string()
         } else if is_nup_mode {
             if entries.len() == 1 {
                 "1 NUP archive · pure-Rust extraction (no keys needed)".to_string()
@@ -1869,9 +1888,9 @@ impl UnpackerApp {
         }
 
         let drop_label = if entries.is_empty() {
-            "Drop .nsp or .nup files here, or click Add files"
+            "Drop .nsp, .nsz, .xci, .xcz, or .nup files here, or click Add files"
         } else {
-            "Drop more .nsp or .nup files here"
+            "Drop more .nsp, .nsz, .xci, .xcz, or .nup files here"
         };
 
         let is_resumable = !output_raw.is_empty()
@@ -2708,11 +2727,13 @@ impl UnpackerApp {
                     };
                     let batch_kind = classify_inputs(&self.nsp_paths);
                     let left_sub = if count == 0 {
-                        "Add .nsp or .nup files and an output folder to start".to_string()
+                        "Add .nsp, .nsz, .xci, .xcz, or .nup files and an output folder to start"
+                            .to_string()
                     } else if batch_kind == InputBatchKind::NupOnly {
                         "Pure-Rust extraction · no NSTool or prod.keys required".to_string()
                     } else if batch_kind == InputBatchKind::Mixed {
-                        "Mixed .nsp and .nup files — extract them in separate runs".to_string()
+                        "Mixed .nup and Switch package files — extract them in separate runs"
+                            .to_string()
                     } else {
                         "Newest update merged with base · DLC saved separately".to_string()
                     };
@@ -3226,13 +3247,13 @@ impl Render for UnpackerApp {
                                         .text_size(px(16.0))
                                         .font_semibold()
                                         .text_color(pal.text)
-                                        .child("Drop .nsp or .nup files here"),
+                                        .child("Drop Switch game files here"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(13.0))
                                         .text_color(pal.text_muted)
-                                        .child("Files or folders containing .nsp / .nup archives"),
+                                        .child("Files or folders containing .nsp / .nsz / .xci / .xcz / .nup"),
                                 ),
                         ),
                 )
