@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0
+
+- Removed the external `nstool` dependency in favor of pure-Rust extraction and inspection across Nintendo Switch formats (PFS0/HFS0, XCI, Ticket, CNMT, NCA2/NCA3, BKTR patching, RomFS, LZ4-compressed and sparse NCAs, NACP, CERT, NPDM, NSO0/NRO0, INI1/KIP1, NAX0, PK11/PK21, Save, and optional RSA personalized tickets).
+- Unified the desktop GUI and headless CLI into a single `nxtract` binary (`extract`, `inspect`, `detect`, `status`, `verify`, `gui`) with an interactive `indicatif` progress bar for TTY terminals.
+- Defaulted to multi-threaded native streaming extraction with `v3` checkpoints and structured streaming progress logs and GUI stage hooks.
+- Added `linux-aarch64` and `windows-aarch64` build and release targets, standardized ARM64 artifact names to `aarch64`, and packaged Linux AppImage artifacts in the build workflow.
+- Preferred the base game filename for auto-generated output folders and aligned CLI `--help` output formatting.
+
 ## 0.0.6
 
 - Added `.nsz`, `.xci`, and `.xcz` container support with pure-Rust NCZ decompression (both solid zstd streams and `NCZBLOCK` random-access blocks) and key-generation hints when `prod.keys` is outdated.
