@@ -1,5 +1,8 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::switch::crypto::verify_sha256_reader;
 use crate::switch::io::{SubReader, checked_name, read_u32_le, read_u64_le, stream_len};
@@ -235,6 +238,50 @@ impl<R: Read + Seek> Pfs0<R> {
     pub fn into_inner(self) -> R {
         self.reader
     }
+
+    /// Stream all files in this `Pfs0` container into `out_dir` (e.g. ExeFS extraction).
+    pub fn extract_all(
+        &mut self,
+        out_dir: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<(usize, u64), String> {
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
+        let mut total_bytes = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        let count = self.entries.len();
+        for i in 0..count {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("Extraction cancelled.".to_string());
+            }
+            let entry = self.entries[i].clone();
+            let dest = out_dir.join(&entry.name);
+            let out_file = File::create(&dest)
+                .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+            if entry.size > 0 {
+                let mut sub = self.open_index(i)?;
+                let mut remaining = entry.size;
+                while remaining > 0 {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err("Extraction cancelled.".to_string());
+                    }
+                    let to_read = (buf.len() as u64).min(remaining) as usize;
+                    sub.read_exact(&mut buf[..to_read])
+                        .map_err(|e| format!("Failed to read PFS0 entry {:?}: {e}", entry.name))?;
+                    writer
+                        .write_all(&buf[..to_read])
+                        .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+                    remaining -= to_read as u64;
+                    total_bytes += to_read as u64;
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+        }
+        Ok((count, total_bytes))
+    }
 }
 
 /// Streaming reader for Nintendo Switch `HFS0` containers (`XCI` root and partitions).
@@ -429,6 +476,50 @@ impl<R: Read + Seek> Hfs0<R> {
 
     pub fn into_inner(self) -> R {
         self.reader
+    }
+
+    /// Stream all files in this `Pfs0` container into `out_dir` (e.g. ExeFS extraction).
+    pub fn extract_all(
+        &mut self,
+        out_dir: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<(usize, u64), String> {
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
+        let mut total_bytes = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        let count = self.entries.len();
+        for i in 0..count {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("Extraction cancelled.".to_string());
+            }
+            let entry = self.entries[i].clone();
+            let dest = out_dir.join(&entry.name);
+            let out_file = File::create(&dest)
+                .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+            if entry.size > 0 {
+                let mut sub = self.open_index(i)?;
+                let mut remaining = entry.size;
+                while remaining > 0 {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err("Extraction cancelled.".to_string());
+                    }
+                    let to_read = (buf.len() as u64).min(remaining) as usize;
+                    sub.read_exact(&mut buf[..to_read])
+                        .map_err(|e| format!("Failed to read PFS0 entry {:?}: {e}", entry.name))?;
+                    writer
+                        .write_all(&buf[..to_read])
+                        .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+                    remaining -= to_read as u64;
+                    total_bytes += to_read as u64;
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+        }
+        Ok((count, total_bytes))
     }
 }
 

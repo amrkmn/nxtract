@@ -1,9 +1,12 @@
+pub mod bktr;
 pub mod cnmt;
 pub mod crypto;
+pub mod extract;
 pub mod io;
 pub mod keys;
 pub mod nca;
 pub mod pfs;
+pub mod romfs;
 pub mod ticket;
 pub mod xci;
 

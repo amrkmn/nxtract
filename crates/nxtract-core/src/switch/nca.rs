@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
+use crate::switch::bktr::{PatchedRomfsReader, RelocationTable, SubsectionTable};
 use crate::switch::cnmt::Cnmt;
 use crate::switch::crypto::{
     AesCtrReader, aes_ecb_decrypt_block, decrypt_xts_switch, sha256_bytes,
@@ -8,6 +9,7 @@ use crate::switch::crypto::{
 use crate::switch::io::{SubReader, read_exact_at, stream_len};
 use crate::switch::keys::{KeyAreaKeyType, KeySet};
 use crate::switch::pfs::Pfs0;
+use crate::switch::romfs::RomFs;
 use crate::switch::ticket::TitleKeyStore;
 
 pub const NCA_HEADER_SIZE: usize = 0xC00;
@@ -764,6 +766,125 @@ impl<R: Read + Seek> Nca<R> {
         }
         let data = self.open_section_data(idx)?;
         Pfs0::open(data)
+    }
+
+    /// Open a standalone (non-BKTR) `RomFS` section.
+    pub fn open_romfs_section(
+        &mut self,
+        idx: usize,
+    ) -> Result<RomFs<SubReader<NcaSectionReader<&mut R>>>, String> {
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(idx)
+            .and_then(|h| h.as_ref())
+            .ok_or_else(|| format!("NCA section {idx} has no FsHeader"))?;
+        if fs_hdr.fs_type != FsType::RomFs {
+            return Err(format!(
+                "NCA section {idx} is {:?}, not RomFs",
+                fs_hdr.fs_type
+            ));
+        }
+        let data = self.open_section_data(idx)?;
+        RomFs::open(data)
+    }
+
+    /// Open a BKTR-patched `RomFS` section by merging `self` (update NCA) with `base` (base NCA).
+    #[allow(clippy::type_complexity)]
+    pub fn open_patched_romfs_section<'a, B: Read + Seek>(
+        &'a mut self,
+        patch_idx: usize,
+        base: &'a mut Nca<B>,
+        base_idx: usize,
+    ) -> Result<
+        RomFs<SubReader<PatchedRomfsReader<NcaSectionReader<&'a mut B>, SubReader<&'a mut R>>>>,
+        String,
+    > {
+        let sec = self
+            .header
+            .section_entries
+            .get(patch_idx)
+            .copied()
+            .filter(|s| s.is_present())
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} is not present"))?;
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(patch_idx)
+            .and_then(|h| h.as_ref())
+            .cloned()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
+
+        if fs_hdr.fs_type != FsType::RomFs {
+            return Err(format!(
+                "Patch NCA section {patch_idx} is {:?}, not RomFs",
+                fs_hdr.fs_type
+            ));
+        }
+        if fs_hdr.encryption_type != EncryptionType::AesCtrEx {
+            return Err(format!(
+                "Patch NCA section {patch_idx} is {:?}, not AesCtrEx (BKTR)",
+                fs_hdr.encryption_type
+            ));
+        }
+        let bktr = fs_hdr
+            .bktr_info
+            .filter(BktrPatchInfo::is_valid)
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
+        let ivfc = fs_hdr
+            .ivfc_info
+            .as_ref()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} is missing IVFC info"))?;
+        let data_level = *ivfc
+            .data_level()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} IVFC has no data level"))?;
+
+        if bktr.relocation_size > MAX_HASH_TABLE_SIZE || bktr.subsection_size > MAX_HASH_TABLE_SIZE
+        {
+            return Err("BKTR metadata table exceeds maximum allowed size".to_string());
+        }
+
+        let ctr_key = self.ctr_key;
+
+        // BKTR relocation and subsection tables are decrypted with standard AES-128-CTR.
+        let (rel_bytes, sub_bytes) = {
+            let enc_sub = self.open_section_encrypted(patch_idx)?;
+            let mut ctr =
+                AesCtrReader::new(enc_sub, ctr_key, fs_hdr.section_ctr, sec.byte_offset())
+                    .map_err(|e| format!("Failed to init AES-CTR for BKTR tables: {e}"))?;
+
+            let mut rel = vec![0u8; bktr.relocation_size as usize];
+            read_exact_at(&mut ctr, bktr.relocation_offset, &mut rel)
+                .map_err(|e| format!("Failed to read BKTR relocation table: {e}"))?;
+
+            let mut sub = vec![0u8; bktr.subsection_size as usize];
+            read_exact_at(&mut ctr, bktr.subsection_offset, &mut sub)
+                .map_err(|e| format!("Failed to read BKTR subsection table: {e}"))?;
+            (rel, sub)
+        };
+
+        let relocation = RelocationTable::parse(&rel_bytes)?;
+        let subsection = SubsectionTable::parse(&sub_bytes)?;
+
+        let base_raw = base.open_section_raw(base_idx)?;
+        let patch_enc = self.open_section_encrypted(patch_idx)?;
+
+        let patched = PatchedRomfsReader::new(
+            base_raw,
+            patch_enc,
+            ctr_key,
+            fs_hdr.section_ctr,
+            sec.byte_offset(),
+            relocation,
+            subsection,
+        );
+        let romfs_sub = SubReader::new(
+            patched,
+            data_level.logical_offset,
+            data_level.hash_data_size,
+        )
+        .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))?;
+        RomFs::open(romfs_sub)
     }
 
     /// Decrypt and parse the `.cnmt` file inside a `Meta` NCA directly from memory.

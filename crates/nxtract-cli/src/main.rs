@@ -16,6 +16,7 @@ use nxtract_core::extractor::{
 use nxtract_core::nup::{NupContainer, extract_nups};
 use nxtract_core::switch::{
     FormatKind, detect_format,
+    extract::extract_switch_packages_native,
     keys::KeySet,
     nca::Nca,
     pfs::{Hfs0, Pfs0},
@@ -25,6 +26,12 @@ use nxtract_core::switch::{
 use sha2::{Digest, Sha256};
 
 const HASH_BUF_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractBackendCli {
+    Nstool,
+    Native,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -50,6 +57,7 @@ enum CliCommand {
         output: PathBuf,
         nstool: Option<PathBuf>,
         keys: Option<PathBuf>,
+        backend: ExtractBackendCli,
         verify: bool,
         quiet: bool,
     },
@@ -73,6 +81,7 @@ COMMANDS:
         Extract .nsp, .nsz, .xci, .xcz, or .nup files.
         Options:
           -o, --output <DIR>    Output directory (must be new, empty, or resumable)
+          --backend <MODE>      Extraction backend: nstool (default) or native (pure Rust)
           --nstool <PATH>       Override path to nstool executable
           --keys <PATH>         Override path to prod.keys
           --no-verify           Skip SHA-256 verification for .nup extraction
@@ -211,6 +220,7 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
     let mut output = None;
     let mut nstool = None;
     let mut keys = None;
+    let mut backend = ExtractBackendCli::Nstool;
     let mut verify = true;
     let mut quiet = false;
     let mut i = 0;
@@ -218,6 +228,18 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
         match args[i].as_str() {
             "-o" | "--output" => {
                 output = Some(expand_user_path(take_value(args, &mut i, "--output")?));
+            }
+            "--backend" => {
+                let val = take_value(args, &mut i, "--backend")?;
+                backend = match val.to_ascii_lowercase().as_str() {
+                    "native" => ExtractBackendCli::Native,
+                    "nstool" => ExtractBackendCli::Nstool,
+                    other => {
+                        return Err(format!(
+                            "Unknown --backend value: {other:?} (expected 'native' or 'nstool')"
+                        ));
+                    }
+                };
             }
             "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
             "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
@@ -246,6 +268,7 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
         output,
         nstool,
         keys,
+        backend,
         verify,
         quiet,
     })
@@ -680,6 +703,7 @@ fn cmd_extract(
     output: &Path,
     nstool_override: Option<&Path>,
     keys_override: Option<&Path>,
+    backend: ExtractBackendCli,
     verify: bool,
     quiet: bool,
 ) -> Result<(), String> {
@@ -711,6 +735,19 @@ fn cmd_extract(
 
     if batch_kind == InputBatchKind::NupOnly {
         extract_nups(inputs, output, verify, &cancelled, &mut log, &mut progress)?;
+    } else if backend == ExtractBackendCli::Native {
+        let (_, keys) = resolve_tools(nstool_override, keys_override);
+        let keys_path = keys
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "prod.keys not found. Pass --keys <PATH>.".to_string())?;
+        extract_switch_packages_native(
+            inputs,
+            &keys_path,
+            output,
+            cancelled,
+            &mut log,
+            &mut progress,
+        )?;
     } else {
         let (tool, keys) = resolve_tools(nstool_override, keys_override);
         let tool_path = tool
@@ -875,6 +912,7 @@ fn run(args: &[String]) -> Result<(), String> {
             output,
             nstool,
             keys,
+            backend,
             verify,
             quiet,
         } => cmd_extract(
@@ -882,6 +920,7 @@ fn run(args: &[String]) -> Result<(), String> {
             &output,
             nstool.as_deref(),
             keys.as_deref(),
+            backend,
             verify,
             quiet,
         ),
@@ -935,6 +974,7 @@ mod tests {
                 output: PathBuf::from("out_dir"),
                 nstool: Some(PathBuf::from("/bin/nstool")),
                 keys: Some(PathBuf::from("/tmp/prod.keys")),
+                backend: ExtractBackendCli::Nstool,
                 verify: false,
                 quiet: true,
             }

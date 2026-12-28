@@ -1,0 +1,519 @@
+use std::io::{self, Read, Seek, SeekFrom};
+
+use crate::switch::crypto::aes_ctr_ex_apply;
+
+pub const BKTR_NODE_SIZE: usize = 0x4000;
+const MAX_BKTR_BUCKETS: u32 = 4096;
+const RELOCATION_ENTRY_SIZE: usize = 0x14;
+const SUBSECTION_ENTRY_SIZE: usize = 0x10;
+
+/// Single virtual-to-physical range in a BKTR `RelocationTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelocationEntry {
+    pub virt_start: u64,
+    pub virt_end: u64,
+    pub phys_offset: u64,
+    pub is_patch: bool,
+}
+
+/// Parsed BKTR `RelocationTable` (flattened and sorted across all buckets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelocationTable {
+    pub total_size: u64,
+    pub entries: Vec<RelocationEntry>,
+}
+
+impl RelocationTable {
+    /// Parse a decrypted BKTR relocation table blob (header node + `N` bucket nodes).
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        let (bucket_count, total_size) = parse_bktr_table_header(data, "RelocationTable")?;
+        let mut entries = Vec::new();
+        let mut prev_end = 0u64;
+
+        for b in 0..bucket_count {
+            let bucket = bucket_slice(data, b)?;
+            let num_entries = u32::from_le_bytes(bucket[0x04..0x08].try_into().unwrap()) as usize;
+            let end_offset = u64::from_le_bytes(bucket[0x08..0x10].try_into().unwrap());
+
+            let needed = 0x10usize
+                .checked_add(
+                    num_entries
+                        .checked_mul(RELOCATION_ENTRY_SIZE)
+                        .ok_or_else(|| "RelocationTable bucket size overflow".to_string())?,
+                )
+                .ok_or_else(|| "RelocationTable bucket offset overflow".to_string())?;
+            if needed > BKTR_NODE_SIZE {
+                return Err(format!(
+                    "RelocationTable bucket {b} entry count {num_entries} exceeds node size"
+                ));
+            }
+
+            let mut raw = Vec::with_capacity(num_entries);
+            for i in 0..num_entries {
+                let off = 0x10 + i * RELOCATION_ENTRY_SIZE;
+                let virt_offset = u64::from_le_bytes(bucket[off..off + 8].try_into().unwrap());
+                let phys_offset = u64::from_le_bytes(bucket[off + 8..off + 16].try_into().unwrap());
+                let is_patch = u32::from_le_bytes(bucket[off + 16..off + 20].try_into().unwrap());
+                raw.push((virt_offset, phys_offset, is_patch != 0));
+            }
+
+            for i in 0..raw.len() {
+                let (virt_start, phys_offset, is_patch) = raw[i];
+                let virt_end = if i + 1 < raw.len() {
+                    raw[i + 1].0
+                } else {
+                    end_offset
+                };
+                if virt_end < virt_start {
+                    return Err(format!(
+                        "RelocationTable bucket {b} entry {i} has decreasing offsets (0x{virt_start:X} > 0x{virt_end:X})"
+                    ));
+                }
+                if virt_end == virt_start {
+                    continue;
+                }
+                if virt_start < prev_end {
+                    return Err(format!(
+                        "RelocationTable entries not sorted/disjoint (0x{virt_start:X} < 0x{prev_end:X})"
+                    ));
+                }
+                prev_end = virt_end;
+                entries.push(RelocationEntry {
+                    virt_start,
+                    virt_end,
+                    phys_offset,
+                    is_patch,
+                });
+            }
+        }
+
+        Ok(Self {
+            total_size,
+            entries,
+        })
+    }
+
+    /// Binary search for the relocation entry covering `virt_offset`.
+    pub fn find(&self, virt_offset: u64) -> Option<&RelocationEntry> {
+        let idx = self
+            .entries
+            .partition_point(|e| e.virt_start <= virt_offset);
+        if idx == 0 {
+            return None;
+        }
+        let entry = &self.entries[idx - 1];
+        if virt_offset < entry.virt_end {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+}
+
+/// Single physical range and AES-CTR-EX counter value in a BKTR `SubsectionTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubsectionEntry {
+    pub start: u64,
+    pub end: u64,
+    pub ctr_val: u32,
+}
+
+/// Parsed BKTR `SubsectionTable` (flattened and sorted across all buckets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubsectionTable {
+    pub total_size: u64,
+    pub entries: Vec<SubsectionEntry>,
+}
+
+impl SubsectionTable {
+    /// Parse a decrypted BKTR subsection table blob (header node + `N` bucket nodes).
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        let (bucket_count, total_size) = parse_bktr_table_header(data, "SubsectionTable")?;
+        let mut entries = Vec::new();
+        let mut prev_end = 0u64;
+
+        for b in 0..bucket_count {
+            let bucket = bucket_slice(data, b)?;
+            let num_entries = u32::from_le_bytes(bucket[0x04..0x08].try_into().unwrap()) as usize;
+            let end_offset = u64::from_le_bytes(bucket[0x08..0x10].try_into().unwrap());
+
+            let needed = 0x10usize
+                .checked_add(
+                    num_entries
+                        .checked_mul(SUBSECTION_ENTRY_SIZE)
+                        .ok_or_else(|| "SubsectionTable bucket size overflow".to_string())?,
+                )
+                .ok_or_else(|| "SubsectionTable bucket offset overflow".to_string())?;
+            if needed > BKTR_NODE_SIZE {
+                return Err(format!(
+                    "SubsectionTable bucket {b} entry count {num_entries} exceeds node size"
+                ));
+            }
+
+            let mut raw = Vec::with_capacity(num_entries);
+            for i in 0..num_entries {
+                let off = 0x10 + i * SUBSECTION_ENTRY_SIZE;
+                let offset = u64::from_le_bytes(bucket[off..off + 8].try_into().unwrap());
+                let ctr_val = u32::from_le_bytes(bucket[off + 12..off + 16].try_into().unwrap());
+                raw.push((offset, ctr_val));
+            }
+
+            for i in 0..raw.len() {
+                let (start, ctr_val) = raw[i];
+                let end = if i + 1 < raw.len() {
+                    raw[i + 1].0
+                } else {
+                    end_offset
+                };
+                if end < start {
+                    return Err(format!(
+                        "SubsectionTable bucket {b} entry {i} has decreasing offsets (0x{start:X} > 0x{end:X})"
+                    ));
+                }
+                if end == start {
+                    continue;
+                }
+                if start < prev_end {
+                    return Err(format!(
+                        "SubsectionTable entries not sorted/disjoint (0x{start:X} < 0x{prev_end:X})"
+                    ));
+                }
+                prev_end = end;
+                entries.push(SubsectionEntry {
+                    start,
+                    end,
+                    ctr_val,
+                });
+            }
+        }
+
+        Ok(Self {
+            total_size,
+            entries,
+        })
+    }
+
+    /// Binary search for the subsection entry covering physical offset `phys_offset`.
+    pub fn find(&self, phys_offset: u64) -> Option<&SubsectionEntry> {
+        let idx = self.entries.partition_point(|e| e.start <= phys_offset);
+        if idx == 0 {
+            return None;
+        }
+        let entry = &self.entries[idx - 1];
+        if phys_offset < entry.end {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_bktr_table_header(data: &[u8], label: &str) -> Result<(usize, u64), String> {
+    if data.len() < BKTR_NODE_SIZE {
+        return Err(format!(
+            "{label} too small ({} bytes, need at least 0x{BKTR_NODE_SIZE:X})",
+            data.len()
+        ));
+    }
+    let bucket_count = u32::from_le_bytes(data[0x04..0x08].try_into().unwrap());
+    let total_size = u64::from_le_bytes(data[0x08..0x10].try_into().unwrap());
+    if bucket_count == 0 || bucket_count > MAX_BKTR_BUCKETS {
+        return Err(format!("{label} has invalid bucket count: {bucket_count}"));
+    }
+    let required_bytes = (bucket_count as usize + 1)
+        .checked_mul(BKTR_NODE_SIZE)
+        .ok_or_else(|| format!("{label} size overflow"))?;
+    if data.len() < required_bytes {
+        return Err(format!(
+            "{label} truncated: need 0x{required_bytes:X} bytes for {bucket_count} bucket(s), got 0x{:X}",
+            data.len()
+        ));
+    }
+    Ok((bucket_count as usize, total_size))
+}
+
+fn bucket_slice(data: &[u8], bucket_idx: usize) -> Result<&[u8], String> {
+    let start = (bucket_idx + 1)
+        .checked_mul(BKTR_NODE_SIZE)
+        .ok_or_else(|| "BKTR bucket offset overflow".to_string())?;
+    let end = start
+        .checked_add(BKTR_NODE_SIZE)
+        .ok_or_else(|| "BKTR bucket end overflow".to_string())?;
+    data.get(start..end)
+        .ok_or_else(|| format!("BKTR bucket {bucket_idx} out of bounds"))
+}
+
+/// Virtual `Read + Seek` reader merging a decrypted base NCA section (`B`) with an
+/// AES-128-CTR-EX encrypted patch NCA section (`P`) via BKTR relocation & subsection tables.
+pub struct PatchedRomfsReader<B, P> {
+    base: B,
+    patch_enc: P,
+    patch_ctr_key: [u8; 16],
+    patch_section_ctr: [u8; 8],
+    patch_section_file_offset: u64,
+    relocation: RelocationTable,
+    subsection: SubsectionTable,
+    pos: u64,
+}
+
+impl<B: Read + Seek, P: Read + Seek> PatchedRomfsReader<B, P> {
+    pub fn new(
+        base: B,
+        patch_enc: P,
+        patch_ctr_key: [u8; 16],
+        patch_section_ctr: [u8; 8],
+        patch_section_file_offset: u64,
+        relocation: RelocationTable,
+        subsection: SubsectionTable,
+    ) -> Self {
+        Self {
+            base,
+            patch_enc,
+            patch_ctr_key,
+            patch_section_ctr,
+            patch_section_file_offset,
+            relocation,
+            subsection,
+            pos: 0,
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.relocation.total_size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.relocation.total_size == 0
+    }
+}
+
+impl<B: Read + Seek, P: Read + Seek> Read for PatchedRomfsReader<B, P> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.relocation.total_size {
+            return Ok(0);
+        }
+
+        let mut total_read = 0usize;
+        while total_read < buf.len() && self.pos < self.relocation.total_size {
+            let rel = self.relocation.find(self.pos).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "BKTR relocation entry not found for virtual offset 0x{:X}",
+                        self.pos
+                    ),
+                )
+            })?;
+
+            let rel_delta = self.pos - rel.virt_start;
+            let rel_avail = rel.virt_end - self.pos;
+            let phys_pos = rel.phys_offset.checked_add(rel_delta).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "BKTR physical offset overflow")
+            })?;
+
+            if !rel.is_patch {
+                let to_read = (buf.len() - total_read).min(rel_avail as usize);
+                self.base.seek(SeekFrom::Start(phys_pos))?;
+                let n = self.base.read(&mut buf[total_read..total_read + to_read])?;
+                if n == 0 {
+                    if total_read > 0 {
+                        break;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("Unexpected EOF reading base NCA at 0x{phys_pos:X}"),
+                    ));
+                }
+                self.pos += n as u64;
+                total_read += n;
+            } else {
+                let sub = self.subsection.find(phys_pos).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "BKTR subsection entry not found for physical offset 0x{phys_pos:X}"
+                        ),
+                    )
+                })?;
+                let sub_avail = sub.end - phys_pos;
+                let to_read = (buf.len() - total_read)
+                    .min(rel_avail as usize)
+                    .min(sub_avail as usize);
+
+                self.patch_enc.seek(SeekFrom::Start(phys_pos))?;
+                let n = self
+                    .patch_enc
+                    .read(&mut buf[total_read..total_read + to_read])?;
+                if n == 0 {
+                    if total_read > 0 {
+                        break;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("Unexpected EOF reading patch NCA at 0x{phys_pos:X}"),
+                    ));
+                }
+                let ctr_offset = self
+                    .patch_section_file_offset
+                    .checked_add(phys_pos)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "BKTR CTR offset overflow")
+                    })?;
+                aes_ctr_ex_apply(
+                    &self.patch_ctr_key,
+                    self.patch_section_ctr,
+                    sub.ctr_val,
+                    ctr_offset,
+                    &mut buf[total_read..total_read + n],
+                );
+                self.pos += n as u64;
+                total_read += n;
+            }
+        }
+
+        Ok(total_read)
+    }
+}
+
+impl<B: Read + Seek, P: Read + Seek> Seek for PatchedRomfsReader<B, P> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(delta) => i128::from(self.relocation.total_size) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position in PatchedRomfsReader",
+            ));
+        }
+        self.pos = u64::try_from(target)
+            .unwrap_or(self.relocation.total_size)
+            .min(self.relocation.total_size);
+        Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    type RelBucketSpec<'a> = (&'a [(u64, u64, u32)], u64);
+
+    fn build_relocation_blob(total_size: u64, buckets: &[RelBucketSpec<'_>]) -> Vec<u8> {
+        let mut out = vec![0u8; (1 + buckets.len()) * BKTR_NODE_SIZE];
+        out[0x04..0x08].copy_from_slice(&(buckets.len() as u32).to_le_bytes());
+        out[0x08..0x10].copy_from_slice(&total_size.to_le_bytes());
+        for (b_idx, (entries, end_off)) in buckets.iter().enumerate() {
+            let base = (1 + b_idx) * BKTR_NODE_SIZE;
+            out[base + 0x04..base + 0x08].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            out[base + 0x08..base + 0x10].copy_from_slice(&end_off.to_le_bytes());
+            for (i, &(virt, phys, is_patch)) in entries.iter().enumerate() {
+                let off = base + 0x10 + i * RELOCATION_ENTRY_SIZE;
+                out[off..off + 8].copy_from_slice(&virt.to_le_bytes());
+                out[off + 8..off + 16].copy_from_slice(&phys.to_le_bytes());
+                out[off + 16..off + 20].copy_from_slice(&is_patch.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn build_subsection_blob(total_size: u64, buckets: &[(&[(u64, u32)], u64)]) -> Vec<u8> {
+        let mut out = vec![0u8; (1 + buckets.len()) * BKTR_NODE_SIZE];
+        out[0x04..0x08].copy_from_slice(&(buckets.len() as u32).to_le_bytes());
+        out[0x08..0x10].copy_from_slice(&total_size.to_le_bytes());
+        for (b_idx, (entries, end_off)) in buckets.iter().enumerate() {
+            let base = (1 + b_idx) * BKTR_NODE_SIZE;
+            out[base + 0x04..base + 0x08].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            out[base + 0x08..base + 0x10].copy_from_slice(&end_off.to_le_bytes());
+            for (i, &(offset, ctr_val)) in entries.iter().enumerate() {
+                let off = base + 0x10 + i * SUBSECTION_ENTRY_SIZE;
+                out[off..off + 8].copy_from_slice(&offset.to_le_bytes());
+                out[off + 12..off + 16].copy_from_slice(&ctr_val.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_bktr_patched_reader_crosses_relocation_and_subsection_boundaries() {
+        let key = [0x77u8; 16];
+        let section_ctr = [0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x01];
+        let patch_sec_file_ofs = 0x4000u64;
+
+        // Base storage: 64 bytes of 'B' + index.
+        let base_data: Vec<u8> = (0u8..64).map(|i| 0x40 + i).collect();
+
+        // Patch plaintext: 48 bytes split into 2 subsections (0..22 with ctr_val=5, 22..48 with ctr_val=9).
+        let patch_plain: Vec<u8> = (0u8..48).map(|i| 0xA0 + i).collect();
+        let mut patch_enc = patch_plain.clone();
+        aes_ctr_ex_apply(
+            &key,
+            section_ctr,
+            5,
+            patch_sec_file_ofs,
+            &mut patch_enc[0..22],
+        );
+        aes_ctr_ex_apply(
+            &key,
+            section_ctr,
+            9,
+            patch_sec_file_ofs + 22,
+            &mut patch_enc[22..48],
+        );
+
+        // Virtual layout (total 80 bytes across 2 buckets):
+        //   0..13  -> base[10..23]
+        //   13..50 -> patch[5..42] (crosses subsection boundary at phys=22, i.e. virt=30!)
+        //   50..65 -> base[0..15]
+        //   65..80 -> patch[33..48]
+        let rel_blob = build_relocation_blob(
+            80,
+            &[
+                (&[(0, 10, 0), (13, 5, 1)], 50),
+                (&[(50, 0, 0), (65, 33, 1)], 80),
+            ],
+        );
+        let sub_blob = build_subsection_blob(48, &[(&[(0, 5), (22, 9)], 48)]);
+
+        let rel = RelocationTable::parse(&rel_blob).unwrap();
+        let sub = SubsectionTable::parse(&sub_blob).unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&base_data[10..23]);
+        expected.extend_from_slice(&patch_plain[5..42]);
+        expected.extend_from_slice(&base_data[0..15]);
+        expected.extend_from_slice(&patch_plain[33..48]);
+        assert_eq!(expected.len(), 80);
+
+        let mut reader = PatchedRomfsReader::new(
+            Cursor::new(base_data),
+            Cursor::new(patch_enc),
+            key,
+            section_ctr,
+            patch_sec_file_ofs,
+            rel,
+            sub,
+        );
+
+        // 1. Read entire virtual space in one shot.
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all, expected);
+
+        // 2. Unaligned reads crossing both relocation and subsection boundaries.
+        reader.seek(SeekFrom::Start(9)).unwrap();
+        let mut mid = [0u8; 45];
+        reader.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid[..], &expected[9..54]);
+
+        // 3. Seek near end and read trailing bytes.
+        reader.seek(SeekFrom::End(-7)).unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, expected[73..80]);
+    }
+}

@@ -168,11 +168,11 @@ impl Ticket {
                 self.rights_id_hex()
             )),
             TitleKeyType::Common => {
-                let rev = self.master_key_revision;
-                let titlekek = keys.titlekek(rev).ok_or_else(|| {
-                    let keygen = u32::from(rev) + 1;
+                let key_idx = self.master_key_revision.saturating_sub(1);
+                let titlekek = keys.titlekek(key_idx).ok_or_else(|| {
+                    let keygen = u32::from(key_idx) + 1;
                     format!(
-                        "Missing titlekek_{rev:02x} (Key Generation {keygen} / master_key_{rev:02x}) \
+                        "Missing titlekek_{key_idx:02x} (Key Generation {keygen} / master_key_{key_idx:02x}) \
                          to decrypt ticket for rights_id {}. Update your prod.keys.",
                         self.rights_id_hex()
                     )
@@ -274,6 +274,7 @@ mod tests {
         aes_ecb_encrypt_block(&titlekek, &mut enc_tk);
 
         let mut ks = KeySet::default();
+        // master_key_revision 0x13 (KeyGen 19) maps to 0-based titlekek_12.
         ks.titlekeks.insert(0x12, titlekek);
 
         let rights_id = [0xAAu8; 16];
@@ -285,11 +286,11 @@ mod tests {
             0x01_0004,
             0x01_0005,
         ] {
-            let raw = build_synthetic_ticket(sig_type, 0, 0x12, rights_id, enc_tk);
+            let raw = build_synthetic_ticket(sig_type, 0, 0x13, rights_id, enc_tk);
             let mut store = TitleKeyStore::new();
             let tik = store.add_ticket_bytes(&raw, &ks).unwrap();
             assert_eq!(tik.issuer, "Root-CA00");
-            assert_eq!(tik.master_key_revision, 0x12);
+            assert_eq!(tik.master_key_revision, 0x13);
             assert_eq!(store.get(&rights_id), Some(&plain_tk));
 
             // Debug must redact title_key_block
@@ -307,7 +308,7 @@ mod tests {
         let err = tik.decrypt_title_key(&KeySet::default()).unwrap_err();
         assert!(err.contains("personalized"), "got: {err}");
 
-        let common = build_synthetic_ticket(0x01_0004, 0, 0x15, rights_id, [0u8; 16]);
+        let common = build_synthetic_ticket(0x01_0004, 0, 0x16, rights_id, [0u8; 16]);
         let tik2 = Ticket::parse(&common).unwrap();
         let err2 = tik2.decrypt_title_key(&KeySet::default()).unwrap_err();
         assert!(err2.contains("titlekek_15"), "got: {err2}");
