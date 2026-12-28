@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use indicatif::{ProgressBar, ProgressStyle};
 
 use nxtract_core::config::{config_path, load_config};
 use nxtract_core::extractor::{
@@ -853,18 +855,57 @@ fn cmd_status(output: &Path, inputs: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-fn make_progress_printer(quiet: bool) -> impl FnMut(ProgressEvent) {
+fn make_progress_printer(quiet: bool, bar: Option<ProgressBar>) -> impl FnMut(ProgressEvent) {
+    let bar_style = ProgressStyle::with_template(
+        "[{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} ({percent}%) {msg}",
+    )
+    .unwrap()
+    .progress_chars("=> ");
+    let spinner_style =
+        ProgressStyle::with_template("[{elapsed_precise}] {spinner:.cyan} {msg}").unwrap();
+
     let mut last_stage = String::new();
     let mut last_pct: Option<i64> = None;
+    let mut is_bar_mode = false;
+
     move |event: ProgressEvent| {
         if quiet {
             return;
         }
+        if let Some(ref pb) = bar {
+            match event.total {
+                Some(total) if total > 0 => {
+                    if !is_bar_mode {
+                        pb.set_style(bar_style.clone());
+                        pb.disable_steady_tick();
+                        is_bar_mode = true;
+                    }
+                    pb.set_length(total as u64);
+                    pb.set_position(event.completed as u64);
+                    if event.current.is_empty() {
+                        pb.set_message(event.stage);
+                    } else {
+                        pb.set_message(format!("{} — {}", event.stage, event.current));
+                    }
+                }
+                _ => {
+                    if is_bar_mode {
+                        pb.set_style(spinner_style.clone());
+                        pb.enable_steady_tick(Duration::from_millis(100));
+                        is_bar_mode = false;
+                    }
+                    pb.set_message(event.stage);
+                    pb.tick();
+                }
+            }
+            return;
+        }
+
+        // Non-TTY fallback: emit every whole percent or stage change.
         let pct_bucket = event.percentage().map(|p| (p * 10.0) as i64);
         if event.stage == last_stage && pct_bucket == last_pct {
             return;
         }
-        // Only emit every whole percent or stage change to avoid flooding logs.
         let stage_changed = event.stage != last_stage;
         let whole_changed = match (pct_bucket, last_pct) {
             (Some(a), Some(b)) => a / 10 != b / 10,
@@ -954,15 +995,33 @@ fn cmd_extract(
 
     let started = Instant::now();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let mut log = |line: String| {
-        if !quiet {
+    let bar = if !quiet && io::stderr().is_terminal() {
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::with_template("[{elapsed_precise}] {spinner:.cyan} {msg}").unwrap(),
+        );
+        pb.enable_steady_tick(Duration::from_millis(100));
+        pb.set_message("Preparing...");
+        Some(pb)
+    } else {
+        None
+    };
+
+    let log_bar = bar.clone();
+    let mut log = move |line: String| {
+        if quiet {
+            return;
+        }
+        if let Some(ref pb) = log_bar {
+            pb.println(line);
+        } else {
             eprintln!("{line}");
         }
     };
-    let mut progress = make_progress_printer(quiet);
+    let mut progress = make_progress_printer(quiet, bar.clone());
 
-    if batch_kind == InputBatchKind::NupOnly {
-        extract_nups(inputs, output, verify, &cancelled, &mut log, &mut progress)?;
+    let res = if batch_kind == InputBatchKind::NupOnly {
+        extract_nups(inputs, output, verify, &cancelled, &mut log, &mut progress)
     } else {
         let keys_path = resolve_keys(keys_override)
             .filter(|p| p.is_file())
@@ -974,8 +1033,13 @@ fn cmd_extract(
             cancelled,
             &mut log,
             &mut progress,
-        )?;
+        )
+    };
+
+    if let Some(pb) = bar {
+        pb.finish_and_clear();
     }
+    res?;
 
     println!(
         "Extracted to {} in {:.2}s",
