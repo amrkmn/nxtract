@@ -302,13 +302,13 @@ pub fn format_duration_secs(secs: u64) -> String {
 pub fn format_display_dir(path: &Path) -> String {
     let dir = path.parent().unwrap_or(path);
     #[cfg(not(windows))]
-    if let Some(home) = dirs::home_dir() {
-        if let Ok(rel) = dir.strip_prefix(&home) {
-            if rel.as_os_str().is_empty() {
-                return "~".to_string();
-            }
-            return format!("~/{}", rel.display());
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = dir.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
         }
+        return format!("~/{}", rel.display());
     }
     dir.display().to_string()
 }
