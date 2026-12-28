@@ -6,6 +6,8 @@ pub const BKTR_NODE_SIZE: usize = 0x4000;
 const MAX_BKTR_BUCKETS: u32 = 4096;
 const RELOCATION_ENTRY_SIZE: usize = 0x14;
 const SUBSECTION_ENTRY_SIZE: usize = 0x10;
+const SPARSE_ENTRY_SIZE: usize = 0x10;
+const SPARSE_HOLE_PHYS: u64 = u64::MAX;
 
 /// Single virtual-to-physical range in a BKTR `RelocationTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +397,196 @@ impl<B: Read + Seek, P: Read + Seek> Seek for PatchedRomfsReader<B, P> {
     }
 }
 
+/// Single virtual-to-physical entry in a Sparse NCA `SparseTable`.
+///
+/// When `phys_offset == None` (encoded as `u64::MAX` / `-1`), reads in `[virt_start, virt_end)`
+/// yield zero bytes without reading from physical storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseEntry {
+    pub virt_start: u64,
+    pub virt_end: u64,
+    pub phys_offset: Option<u64>,
+}
+
+/// Parsed Sparse NCA bucket tree (`FsHeader.sparse_info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparseTable {
+    pub total_size: u64,
+    pub entries: Vec<SparseEntry>,
+}
+
+impl SparseTable {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        let (bucket_count, total_size) = parse_bktr_table_header(data, "SparseTable")?;
+        let mut entries = Vec::new();
+        let mut prev_end = 0u64;
+
+        for b in 0..bucket_count {
+            let bucket = bucket_slice(data, b)?;
+            let num_entries = u32::from_le_bytes(bucket[0x04..0x08].try_into().unwrap()) as usize;
+            let end_offset = u64::from_le_bytes(bucket[0x08..0x10].try_into().unwrap());
+            let needed = 0x10usize
+                .checked_add(
+                    num_entries
+                        .checked_mul(SPARSE_ENTRY_SIZE)
+                        .ok_or_else(|| "SparseTable bucket size overflow".to_string())?,
+                )
+                .ok_or_else(|| "SparseTable bucket offset overflow".to_string())?;
+            if needed > BKTR_NODE_SIZE {
+                return Err(format!(
+                    "SparseTable bucket {b} entry count {num_entries} exceeds node size"
+                ));
+            }
+
+            let mut raw = Vec::with_capacity(num_entries);
+            for i in 0..num_entries {
+                let off = 0x10 + i * SPARSE_ENTRY_SIZE;
+                let virt_offset = u64::from_le_bytes(bucket[off..off + 8].try_into().unwrap());
+                let phys_offset = u64::from_le_bytes(bucket[off + 8..off + 16].try_into().unwrap());
+                raw.push((virt_offset, phys_offset));
+            }
+
+            for i in 0..raw.len() {
+                let (virt_start, phys_raw) = raw[i];
+                let virt_end = if i + 1 < raw.len() {
+                    raw[i + 1].0
+                } else {
+                    end_offset
+                };
+                if virt_end < virt_start {
+                    return Err(format!(
+                        "SparseTable bucket {b} entry {i} has decreasing offsets"
+                    ));
+                }
+                if virt_end == virt_start {
+                    continue;
+                }
+                if virt_start < prev_end {
+                    return Err("SparseTable entries not sorted/disjoint".to_string());
+                }
+                prev_end = virt_end;
+                entries.push(SparseEntry {
+                    virt_start,
+                    virt_end,
+                    phys_offset: (phys_raw != SPARSE_HOLE_PHYS).then_some(phys_raw),
+                });
+            }
+        }
+
+        Ok(Self {
+            total_size,
+            entries,
+        })
+    }
+
+    pub fn find(&self, virt_offset: u64) -> Option<&SparseEntry> {
+        let idx = self
+            .entries
+            .partition_point(|e| e.virt_start <= virt_offset);
+        if idx == 0 {
+            return None;
+        }
+        let entry = &self.entries[idx - 1];
+        if virt_offset < entry.virt_end {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+}
+
+/// Virtual `Read + Seek` reader mapping a sparse NCA storage into a linear address space.
+pub struct SparseReader<R> {
+    inner: R,
+    table: SparseTable,
+    pos: u64,
+}
+
+impl<R: Read + Seek> SparseReader<R> {
+    pub fn new(inner: R, table: SparseTable) -> Self {
+        Self {
+            inner,
+            table,
+            pos: 0,
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.table.total_size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.total_size == 0
+    }
+}
+
+impl<R: Read + Seek> Read for SparseReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.table.total_size {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        while total < buf.len() && self.pos < self.table.total_size {
+            let entry = self.table.find(self.pos).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("SparseTable entry not found for offset 0x{:X}", self.pos),
+                )
+            })?;
+            let avail = (entry.virt_end - self.pos) as usize;
+            let to_read = (buf.len() - total).min(avail);
+            match entry.phys_offset {
+                None => {
+                    buf[total..total + to_read].fill(0);
+                    self.pos += to_read as u64;
+                    total += to_read;
+                }
+                Some(phys_base) => {
+                    let phys_pos = phys_base
+                        .checked_add(self.pos - entry.virt_start)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Sparse phys overflow")
+                        })?;
+                    self.inner.seek(SeekFrom::Start(phys_pos))?;
+                    let n = self.inner.read(&mut buf[total..total + to_read])?;
+                    if n == 0 {
+                        if total > 0 {
+                            break;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("Unexpected EOF reading sparse storage at 0x{phys_pos:X}"),
+                        ));
+                    }
+                    self.pos += n as u64;
+                    total += n;
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl<R: Read + Seek> Seek for SparseReader<R> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(delta) => i128::from(self.table.total_size) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to negative position in SparseReader",
+            ));
+        }
+        self.pos = u64::try_from(target)
+            .unwrap_or(self.table.total_size)
+            .min(self.table.total_size);
+        Ok(self.pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -515,5 +707,30 @@ mod tests {
         let mut tail = Vec::new();
         reader.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, expected[73..80]);
+    }
+
+    #[test]
+    fn test_sparse_reader_holes_and_data() {
+        let mut blob = vec![0u8; 2 * BKTR_NODE_SIZE];
+        blob[0x04..0x08].copy_from_slice(&1u32.to_le_bytes()); // 1 bucket
+        blob[0x08..0x10].copy_from_slice(&20u64.to_le_bytes()); // total_size = 20
+        let b = BKTR_NODE_SIZE;
+        blob[b + 0x04..b + 0x08].copy_from_slice(&3u32.to_le_bytes()); // 3 entries
+        blob[b + 0x08..b + 0x10].copy_from_slice(&20u64.to_le_bytes()); // end_offset
+        // Entry 0: virt 0..6 -> phys 0..6
+        blob[b + 0x10..b + 0x18].copy_from_slice(&0u64.to_le_bytes());
+        blob[b + 0x18..b + 0x20].copy_from_slice(&0u64.to_le_bytes());
+        // Entry 1: virt 6..14 -> sparse zero hole
+        blob[b + 0x20..b + 0x28].copy_from_slice(&6u64.to_le_bytes());
+        blob[b + 0x28..b + 0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+        // Entry 2: virt 14..20 -> phys 6..12
+        blob[b + 0x30..b + 0x38].copy_from_slice(&14u64.to_le_bytes());
+        blob[b + 0x38..b + 0x40].copy_from_slice(&6u64.to_le_bytes());
+
+        let table = SparseTable::parse(&blob).unwrap();
+        let mut reader = SparseReader::new(Cursor::new(b"ABCDEF123456".to_vec()), table);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"ABCDEF\x00\x00\x00\x00\x00\x00\x00\x00123456");
     }
 }

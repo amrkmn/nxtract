@@ -2,6 +2,11 @@ const INI1_MAGIC: &[u8; 4] = b"INI1";
 const INI1_HEADER_SIZE: usize = 0x10;
 const KIP1_MAGIC: &[u8; 4] = b"KIP1";
 const KIP1_HEADER_SIZE: usize = 0x100;
+const PK11_MAGIC: &[u8; 4] = b"PK11";
+const PK11_HEADER_SIZE: usize = 0x20;
+const PK21_MAGIC: &[u8; 4] = b"PK21";
+const PK21_HEADER_OFFSET: usize = 0x100;
+const PK21_HEADER_SIZE: usize = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kip1SectionHeader {
@@ -151,6 +156,102 @@ impl Ini1 {
     }
 }
 
+/// Parsed Nintendo Switch `PK11` (Package1) inner header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pk11Header {
+    pub warmboot_size: u32,
+    pub warmboot_offset: u32,
+    pub bootloader_size: u32,
+    pub bootloader_offset: u32,
+    pub secure_monitor_size: u32,
+    pub secure_monitor_offset: u32,
+}
+
+impl Pk11Header {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        if data.len() < PK11_HEADER_SIZE {
+            return Err(format!("Truncated PK11 header ({} bytes)", data.len()));
+        }
+        if &data[0..4] != PK11_MAGIC {
+            return Err(format!(
+                "Invalid PK11 magic: expected PK11, got {:?}",
+                String::from_utf8_lossy(&data[0..4])
+            ));
+        }
+        let u32_at = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        Ok(Self {
+            warmboot_size: u32_at(0x04),
+            warmboot_offset: u32_at(0x08),
+            bootloader_size: u32_at(0x10),
+            bootloader_offset: u32_at(0x14),
+            secure_monitor_size: u32_at(0x18),
+            secure_monitor_offset: u32_at(0x1C),
+        })
+    }
+}
+
+/// Parsed Nintendo Switch `PK21` (Package2) header (decrypted `0x100..0x200`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pk21Header {
+    pub header_ctr: [u8; 16],
+    pub section_ctrs: [[u8; 16]; 4],
+    pub base_offset: u32,
+    pub version: u8,
+    pub section_sizes: [u32; 4],
+    pub section_offsets: [u32; 4],
+    pub section_hashes: [[u8; 32]; 4],
+}
+
+impl Pk21Header {
+    /// Parse an already-decrypted `PK21` header (`0x100` bytes starting at offset `0x100`
+    /// of the Package2 file, or a standalone `0x100`-byte decrypted header buffer).
+    pub fn parse_decrypted(data: &[u8]) -> Result<Self, String> {
+        let hdr = if data.len() >= PK21_HEADER_OFFSET + PK21_HEADER_SIZE
+            && &data[PK21_HEADER_OFFSET + 0x50..PK21_HEADER_OFFSET + 0x54] == PK21_MAGIC
+        {
+            &data[PK21_HEADER_OFFSET..PK21_HEADER_OFFSET + PK21_HEADER_SIZE]
+        } else if data.len() >= PK21_HEADER_SIZE && &data[0x50..0x54] == PK21_MAGIC {
+            &data[0..PK21_HEADER_SIZE]
+        } else {
+            return Err("Invalid or encrypted PK21 header (magic PK21 not found)".to_string());
+        };
+
+        let mut header_ctr = [0u8; 16];
+        header_ctr.copy_from_slice(&hdr[0x00..0x10]);
+        let mut section_ctrs = [[0u8; 16]; 4];
+        for (i, ctr) in section_ctrs.iter_mut().enumerate() {
+            let off = 0x10 + i * 16;
+            ctr.copy_from_slice(&hdr[off..off + 16]);
+        }
+        let base_offset = u32::from_le_bytes(hdr[0x54..0x58].try_into().unwrap());
+        let version = hdr[0x5C];
+
+        let mut section_sizes = [0u32; 4];
+        let mut section_offsets = [0u32; 4];
+        for i in 0..4 {
+            section_sizes[i] =
+                u32::from_le_bytes(hdr[0x60 + i * 4..0x64 + i * 4].try_into().unwrap());
+            section_offsets[i] =
+                u32::from_le_bytes(hdr[0x70 + i * 4..0x74 + i * 4].try_into().unwrap());
+        }
+        let mut section_hashes = [[0u8; 32]; 4];
+        for (i, hash) in section_hashes.iter_mut().enumerate() {
+            let off = 0x80 + i * 32;
+            hash.copy_from_slice(&hdr[off..off + 32]);
+        }
+
+        Ok(Self {
+            header_ctr,
+            section_ctrs,
+            base_offset,
+            version,
+            section_sizes,
+            section_offsets,
+            section_hashes,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +283,27 @@ mod tests {
         assert_eq!(parsed.entries[0].header.name, "FS");
         assert_eq!(parsed.entries[1].header.name, "Loader");
         assert_eq!(parsed.entries[1].header.title_id, 0x0100_0000_0000_0001);
+    }
+
+    #[test]
+    fn test_pk11_and_pk21_header_parse() {
+        let mut pk11 = vec![0u8; PK11_HEADER_SIZE];
+        pk11[0..4].copy_from_slice(b"PK11");
+        pk11[0x04..0x08].copy_from_slice(&0x1000u32.to_le_bytes());
+        pk11[0x10..0x14].copy_from_slice(&0x2000u32.to_le_bytes());
+        pk11[0x18..0x1C].copy_from_slice(&0x3000u32.to_le_bytes());
+        let p1 = Pk11Header::parse(&pk11).unwrap();
+        assert_eq!(p1.warmboot_size, 0x1000);
+        assert_eq!(p1.bootloader_size, 0x2000);
+        assert_eq!(p1.secure_monitor_size, 0x3000);
+
+        let mut pk21 = vec![0u8; PK21_HEADER_OFFSET + PK21_HEADER_SIZE];
+        let h = &mut pk21[PK21_HEADER_OFFSET..];
+        h[0x50..0x54].copy_from_slice(b"PK21");
+        h[0x5C] = 0x0E;
+        h[0x60..0x64].copy_from_slice(&0x40000u32.to_le_bytes());
+        let p2 = Pk21Header::parse_decrypted(&pk21).unwrap();
+        assert_eq!(p2.version, 0x0E);
+        assert_eq!(p2.section_sizes[0], 0x40000);
     }
 }

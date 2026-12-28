@@ -21,13 +21,15 @@ use nxtract_core::switch::{
     detect_format_with_path,
     exec::{NroHeader, NsoHeader},
     extract::extract_switch_packages_native,
-    firmware::{Ini1, Kip1Header},
+    firmware::{Ini1, Kip1Header, Pk11Header, Pk21Header},
     keys::KeySet,
     nacp::Nacp,
+    nax0::Nax0Header,
     nca::Nca,
     npdm::Npdm,
     pfs::{Hfs0, Pfs0},
     romfs::RomFs,
+    save::SaveHeader,
     ticket::{Ticket, TitleKeyStore},
     xci::Xci,
 };
@@ -728,6 +730,60 @@ fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(),
             println!("  TitleId:    {:016x}", kip.title_id);
             println!("  Priority:   {}", kip.main_thread_priority);
             println!("  TotalSize:  {}", format_bytes(kip.total_size as u64));
+            Ok(())
+        }
+        FormatKind::Pk11 => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let pk11 = Pk11Header::parse(&raw)?;
+            println!("[PK11]");
+            println!(
+                "  Warmboot:   {}",
+                format_bytes(u64::from(pk11.warmboot_size))
+            );
+            println!(
+                "  Bootloader: {}",
+                format_bytes(u64::from(pk11.bootloader_size))
+            );
+            println!(
+                "  SecMon:     {}",
+                format_bytes(u64::from(pk11.secure_monitor_size))
+            );
+            Ok(())
+        }
+        FormatKind::Pk21 => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let pk21 = Pk21Header::parse_decrypted(&raw)?;
+            println!("[PK21]");
+            println!("  Version:    {}", pk21.version);
+            for (i, &sz) in pk21.section_sizes.iter().enumerate() {
+                if sz > 0 {
+                    println!("  Section {i}:  {}", format_bytes(u64::from(sz)));
+                }
+            }
+            Ok(())
+        }
+        FormatKind::Nax0 => {
+            let mut raw = [0u8; 0x60];
+            file.read_exact(&mut raw)
+                .map_err(|e| format!("Failed to read NAX0 header: {e}"))?;
+            let nax = Nax0Header::parse(&raw)?;
+            println!("[NAX0]");
+            println!("  ContentSize: {}", format_bytes(nax.content_size));
+            Ok(())
+        }
+        FormatKind::Save => {
+            let save = SaveHeader::from_file(path)?;
+            println!("[SAVE / DISF]");
+            println!("  Version:    0x{:08x}", save.disf_version);
+            println!("  TitleId:    {:016x}", save.title_id);
+            println!("  SaveId:     {:016x}", save.save_id);
+            println!("  SaveType:   {}", save.save_data_type);
+            println!(
+                "  Blocks:     DPFS={} JNGL={} RMAP={} SAVE={}",
+                save.has_dpfs, save.has_jngl, save.has_rmap, save.has_save_block
+            );
             Ok(())
         }
         FormatKind::RomFs => {

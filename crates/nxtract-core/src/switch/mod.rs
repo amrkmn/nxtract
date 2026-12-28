@@ -8,10 +8,12 @@ pub mod firmware;
 pub mod io;
 pub mod keys;
 pub mod nacp;
+pub mod nax0;
 pub mod nca;
 pub mod npdm;
 pub mod pfs;
 pub mod romfs;
+pub mod save;
 pub mod ticket;
 pub mod xci;
 
@@ -30,6 +32,10 @@ pub enum FormatKind {
     Nro0,
     Ini1,
     Kip1,
+    Pk11,
+    Pk21,
+    Nax0,
+    Save,
     RomFs,
     Nacp,
     Cert,
@@ -51,6 +57,10 @@ impl FormatKind {
             Self::Nro0 => "NRO0",
             Self::Ini1 => "INI1",
             Self::Kip1 => "KIP1",
+            Self::Pk11 => "PK11",
+            Self::Pk21 => "PK21",
+            Self::Nax0 => "NAX0",
+            Self::Save => "SAVE",
             Self::RomFs => "RomFS",
             Self::Nacp => "NACP",
             Self::Cert => "CERT",
@@ -80,6 +90,7 @@ pub fn detect_format<R: Read + Seek>(reader: &mut R) -> stdio::Result<FormatKind
             b"NSO0" => FormatKind::Nso0,
             b"INI1" => FormatKind::Ini1,
             b"KIP1" => FormatKind::Kip1,
+            b"PK11" => FormatKind::Pk11,
             _ => FormatKind::Unknown,
         };
     }
@@ -93,12 +104,32 @@ pub fn detect_format<R: Read + Seek>(reader: &mut R) -> stdio::Result<FormatKind
         }
     }
 
+    if kind == FormatKind::Unknown && len >= 0x24 {
+        let mut nax_magic = [0u8; 4];
+        reader.seek(SeekFrom::Start(0x20))?;
+        reader.read_exact(&mut nax_magic)?;
+        if &nax_magic == b"NAX0" {
+            kind = FormatKind::Nax0;
+        }
+    }
+
     if kind == FormatKind::Unknown && len >= 0x104 {
         let mut xci_magic = [0u8; 4];
         reader.seek(SeekFrom::Start(0x100))?;
         reader.read_exact(&mut xci_magic)?;
-        if &xci_magic == b"HEAD" {
-            kind = FormatKind::Xci;
+        match &xci_magic {
+            b"HEAD" => kind = FormatKind::Xci,
+            b"DISF" => kind = FormatKind::Save,
+            _ => {}
+        }
+    }
+
+    if kind == FormatKind::Unknown && len >= 0x154 {
+        let mut pk21_magic = [0u8; 4];
+        reader.seek(SeekFrom::Start(0x150))?;
+        reader.read_exact(&mut pk21_magic)?;
+        if &pk21_magic == b"PK21" {
+            kind = FormatKind::Pk21;
         }
     }
 

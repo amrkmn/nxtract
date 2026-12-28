@@ -235,6 +235,21 @@ impl BktrPatchInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseInfo {
+    pub bucket_offset: u64,
+    pub bucket_size: u64,
+    pub magic: [u8; 4],
+    pub physical_offset: u64,
+    pub generation: u16,
+}
+
+impl SparseInfo {
+    pub fn is_valid(&self) -> bool {
+        &self.magic == b"BKTR" && self.generation != 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsHeader {
     pub version: u16,
@@ -244,6 +259,7 @@ pub struct FsHeader {
     pub sha256_info: Option<HierarchicalSha256Info>,
     pub ivfc_info: Option<IvfcInfo>,
     pub bktr_info: Option<BktrPatchInfo>,
+    pub sparse_info: Option<SparseInfo>,
     /// Upper 8 bytes of the AES-128-CTR counter (big-endian `secure_value || generation`).
     pub section_ctr: [u8; 8],
 }
@@ -348,6 +364,21 @@ impl FsHeader {
         let ctr_u64 = u64::from_le_bytes(raw[0x140..0x148].try_into().unwrap());
         let section_ctr = ctr_u64.to_be_bytes();
 
+        let sp = &raw[0x148..0x178];
+        let sp_magic: [u8; 4] = sp[0x10..0x14].try_into().unwrap();
+        let sp_gen = u16::from_le_bytes(sp[0x28..0x2A].try_into().unwrap());
+        let sparse_info = if &sp_magic == b"BKTR" && sp_gen != 0 {
+            Some(SparseInfo {
+                bucket_offset: u64::from_le_bytes(sp[0x00..0x08].try_into().unwrap()),
+                bucket_size: u64::from_le_bytes(sp[0x08..0x10].try_into().unwrap()),
+                magic: sp_magic,
+                physical_offset: u64::from_le_bytes(sp[0x20..0x28].try_into().unwrap()),
+                generation: sp_gen,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             version,
             fs_type,
@@ -356,6 +387,7 @@ impl FsHeader {
             sha256_info,
             ivfc_info,
             bktr_info,
+            sparse_info,
             section_ctr,
         })
     }

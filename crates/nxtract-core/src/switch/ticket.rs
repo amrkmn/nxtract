@@ -183,6 +183,30 @@ impl Ticket {
             }
         }
     }
+
+    /// Decrypt a personalized ticket's `title_key_block` using RSA-OAEP-SHA256 with a
+    /// console-specific `eticket_rsa_keypair` private key (requires the optional
+    /// `personalized-tickets` Cargo feature).
+    #[cfg(feature = "personalized-tickets")]
+    pub fn decrypt_personalized_title_key(
+        &self,
+        private_key: &rsa::RsaPrivateKey,
+    ) -> Result<[u8; 16], String> {
+        if self.title_key_type != TitleKeyType::Personalized {
+            return Err("Ticket is not personalized; use decrypt_title_key instead.".to_string());
+        }
+        let padding = rsa::Oaep::new::<sha2::Sha256>();
+        let decrypted = private_key
+            .decrypt(padding, &self.title_key_block)
+            .map_err(|e| format!("RSA-OAEP personalized ticket decryption failed: {e}"))?;
+        if decrypted.len() < 16 {
+            return Err(format!(
+                "Decrypted personalized title key too short ({} bytes)",
+                decrypted.len()
+            ));
+        }
+        Ok(decrypted[0..16].try_into().unwrap())
+    }
 }
 
 /// Decrypted title-key lookup table merging container `.tik` files and `title.keys` fallback.

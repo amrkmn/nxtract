@@ -48,6 +48,10 @@ pub struct KeySet {
     pub key_area_key_application_source: Option<[u8; 16]>,
     pub key_area_key_ocean_source: Option<[u8; 16]>,
     pub key_area_key_system_source: Option<[u8; 16]>,
+    pub sd_seed: Option<[u8; 16]>,
+    pub sd_card_kek_source: Option<[u8; 16]>,
+    pub sd_card_nca_key_source: Option<[u8; 32]>,
+    pub sd_card_save_key_source: Option<[u8; 32]>,
     pub master_keys: BTreeMap<u8, [u8; 16]>,
     pub titlekeks: BTreeMap<u8, [u8; 16]>,
     pub key_area_key_application: BTreeMap<u8, [u8; 16]>,
@@ -208,6 +212,26 @@ impl KeySet {
                 "key_area_key_system_source" => {
                     if let Some(k) = decode_hex_array::<16>(val) {
                         self.key_area_key_system_source = Some(k);
+                    }
+                }
+                "sd_seed" => {
+                    if let Some(k) = decode_hex_array::<16>(val) {
+                        self.sd_seed = Some(k);
+                    }
+                }
+                "sd_card_kek_source" => {
+                    if let Some(k) = decode_hex_array::<16>(val) {
+                        self.sd_card_kek_source = Some(k);
+                    }
+                }
+                "sd_card_nca_key_source" => {
+                    if let Some(k) = decode_hex_array::<32>(val) {
+                        self.sd_card_nca_key_source = Some(k);
+                    }
+                }
+                "sd_card_save_key_source" => {
+                    if let Some(k) = decode_hex_array::<32>(val) {
+                        self.sd_card_save_key_source = Some(k);
                     }
                 }
                 _ => {
