@@ -33,9 +33,9 @@ impl UnpackerApp {
         let tools_ready = is_nup_mode || keys_ok;
 
         let tools_summary = if is_nup_mode {
-            "Pure-Rust NUP mode · prod.keys not required".to_string()
+            "NUP mode · prod.keys not required".to_string()
         } else if keys_ok {
-            "Native Rust extractor ready · prod.keys found".to_string()
+            "Ready · prod.keys found".to_string()
         } else {
             "Setup needed for Switch packages · prod.keys not found (.nup works without it)"
                 .to_string()
@@ -92,7 +92,7 @@ impl UnpackerApp {
                 .to_string()
         } else if is_nup_mode {
             if entries.len() == 1 {
-                "1 NUP archive · pure-Rust extraction (no keys needed)".to_string()
+                "1 NUP archive · no keys needed".to_string()
             } else {
                 format!(
                     "{} NUP archives · each extracted into its own subfolder",

@@ -38,7 +38,7 @@ impl UnpackerApp {
                     "Add .nsp, .nsz, .xci, .xcz, or .nup files and an output folder to start"
                         .to_string()
                 } else if batch_kind == InputBatchKind::NupOnly {
-                    "Pure-Rust extraction · no prod.keys required".to_string()
+                    "NUP archive extraction · no prod.keys required".to_string()
                 } else if batch_kind == InputBatchKind::Mixed {
                     "Mixed .nup and Switch package files — extract them in separate runs"
                         .to_string()
@@ -380,7 +380,7 @@ impl UnpackerApp {
                         div()
                             .text_size(px(12.0))
                             .text_color(pal.text_muted)
-                            .child(format!("v{APP_VERSION} · Pure-Rust Switch Extractor")),
+                            .child(format!("v{APP_VERSION} · Switch Package Extractor")),
                     )
                     .child(
                         div()

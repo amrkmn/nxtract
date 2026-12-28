@@ -274,7 +274,7 @@ where
     let mut pending_ncz: Vec<(String, PathBuf, u64, u64)> = Vec::new();
 
     // Pass 1: Index all containers, load tickets, and collect .cnmt.nca + content NCAs.
-    log("Scanning Switch containers (pure-Rust streaming, no temporary NCA copies).".to_string());
+    log("Scanning Switch containers (streaming, no temporary NCA copies).".to_string());
     let total_inputs = inputs.len();
     for (input_idx, input) in inputs.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {

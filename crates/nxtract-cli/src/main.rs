@@ -69,14 +69,14 @@ enum CliCommand {
 fn print_help() {
     println!(
         "{APP_NAME} CLI {APP_VERSION}
-Pure-Rust headless extraction and inspection tool for Nintendo Switch packages.
+Headless extraction and inspection tool for Nintendo Switch packages.
 
 USAGE:
     nxtract-cli <COMMAND> [OPTIONS]
 
 COMMANDS:
     extract <INPUT>... -o <OUTPUT>
-        Extract .nsp, .nsz, .xci, .xcz, or .nup files in pure Rust.
+        Extract .nsp, .nsz, .xci, .xcz, or .nup files.
         Options:
           -o, --output <DIR>    Output directory (must be new, empty, or resumable)
           --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
@@ -320,7 +320,7 @@ fn cmd_detect(keys_override: Option<&Path>) -> Result<(), String> {
             })
             .unwrap_or_else(|| "(unavailable)".to_string())
     );
-    println!("backend:     pure Rust (built-in)");
+    println!("backend:     built-in");
     match keys {
         Some(ref p) if p.is_file() => {
             let kg = max_key_generation_in_keys(p)
