@@ -85,22 +85,22 @@ COMMANDS:
     extract <INPUT>... -o <OUTPUT>
         Extract supported Switch package files.
         Options:
-          -o, --output <DIR>    Output directory (must be new, empty, or resumable)
-          --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
-          --keys <PATH>         Override path to prod.keys
-          --no-verify           Skip SHA-256 verification for NUP extraction
-          -q, --quiet           Suppress progress updates (still prints errors)
+            -o, --output <DIR>    Output directory (must be new, empty, or resumable)
+            --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
+            --keys <PATH>         Override path to prod.keys
+            --no-verify           Skip SHA-256 verification for NUP extraction
+            -q, --quiet           Suppress progress updates (still prints errors)
 
     inspect <INPUT>...
         Inspect supported Switch containers, archives, and asset files.
         Options:
-          --keys <PATH>         Path to prod.keys (decrypts CNMT/NACP/NCA metadata)
+            --keys <PATH>         Path to prod.keys (decrypts CNMT/NACP/NCA metadata)
 
     detect
         Show detected config.json, prod.keys, and max key generation.
         (Never prints secret key values.)
         Options:
-          --keys <PATH>         Check a specific prod.keys file
+            --keys <PATH>         Check a specific prod.keys file
 
     status <OUTPUT> <INPUT>...
         Check checkpoint resume status for an output folder and input list.
@@ -108,10 +108,10 @@ COMMANDS:
     verify <DIR_A> <DIR_B>
         Compare two extracted directory trees (relative paths, sizes, SHA-256).
         Options:
-          --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
+            --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
 
-    help, -h, --help          Print this help message
-    version, -V, --version    Print version information"
+    help, -h, --help              Print this help message
+    version, -V, --version        Print version information"
     );
 }
 
