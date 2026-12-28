@@ -292,8 +292,8 @@ cargo run -p nxtract-cli --release -- verify /tmp/out-nstool /tmp/out-native
 
 ---
 
-## 9. Open Decisions
+## 9. Decisions & Open Questions
 
-1. **Personalized ticket RSA decryption (`rsa` crate):** Should `eticket_rsa_keypair` decryption be compiled in by default (adds `rsa` crate dependency) or behind an optional Cargo feature?
-2. **UI scope for Tier 2/3 formats:** Should the GPUI desktop app stay focused on game package extraction (with `NACP` title/icon enrichment) while `nxtract-cli` exposes low-level inspection/extraction for `NSO0`, `NRO0`, `INI1`, `KIP1`, `CERT`, `NPDM`, `NAX0`, and `SAVE`?
-3. **Checkpoint compatibility:** When switching to streaming native extraction (no `_nsp_work_*` NCA dump for `.nsp`/`.xci`), bump `STATE_VERSION` to `3` and track completed target keys only (plus `.ncz` temp paths when applicable).
+1. **Personalized ticket RSA decryption (`rsa` crate) — *Open (recommended: optional Cargo feature)*:** Most shared `.nsp`/`.xci` dumps use *common* tickets (decrypted with `titlekek_XX` via AES, already built in). *Personalized* tickets are tied to one specific console and need both `eticket_rsa_keypair` from that console's `prod.keys` and the `rsa` crate. Keeping `rsa` behind an optional Cargo feature avoids extra build size/dependencies for everyone else.
+2. **UI scope for Tier 2/3 formats — *Decided*:** Keep the GPUI desktop app focused on game package extraction (plus `NACP` title/version display), while `nxtract-cli` exposes low-level inspection/extraction for `NSO0`, `NRO0`, `INI1`, `KIP1`, `CERT`, `NPDM`, `NAX0`, and `SAVE`.
+3. **Checkpoint compatibility — *Decided*:** Bump `STATE_VERSION` from `2` to `3` when switching to streaming native extraction (track completed target keys and temporary `.ncz` decompression paths when applicable).
