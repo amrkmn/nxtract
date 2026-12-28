@@ -23,18 +23,23 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            target: linux-x86_64
             bin: nxtract
             artifact: nxtract-linux-x86_64
           - os: ubuntu-24.04-arm
+            target: linux-aarch64
             bin: nxtract
             artifact: nxtract-linux-aarch64
           - os: macos-latest
+            target: macos-aarch64
             bin: nxtract
             artifact: nxtract-macos-aarch64
           - os: windows-latest
+            target: windows-x86_64
             bin: nxtract.exe
             artifact: nxtract-windows-x86_64.exe
           - os: windows-11-arm
+            target: windows-aarch64
             bin: nxtract.exe
             artifact: nxtract-windows-aarch64.exe
 
@@ -57,6 +62,7 @@ jobs:
             libfontconfig1-dev
             libfreetype-dev
             mold
+            zsync
           version: 1.0
 
       - name: Configure mold linker (Linux)
@@ -73,10 +79,15 @@ jobs:
           cache-on-failure: true
 
       - name: Run unit tests
-        run: cargo test --workspace --lib --release
+        run: cargo test --workspace --release
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Package AppImage (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash .github/scripts/package-appimage.sh "${GITHUB_REF_NAME}" "${{ matrix.target }}" "${{ matrix.bin }}"
 
       - name: Stage artifact
         shell: bash
@@ -87,4 +98,12 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: staging/${{ matrix.artifact }}
+          compression-level: 1
+
+      - name: Upload AppImage artifact (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}.AppImage
+          path: dist/${{ matrix.artifact }}.AppImage
           compression-level: 1
