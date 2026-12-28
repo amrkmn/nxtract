@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core Nintendo Switch NSP, NSZ, XCI, XCZ, and pure-Rust NUP extraction library."
+description = "Pure-Rust Nintendo Switch NSP, NSZ, XCI, XCZ, and NUP extraction and inspection library."
 
 [features]
 default = []

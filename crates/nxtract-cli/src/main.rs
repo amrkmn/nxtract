@@ -2,16 +2,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use nxtract_core::config::{config_path, load_config};
 use nxtract_core::extractor::{
-    APP_NAME, APP_VERSION, Extractor, InputBatchKind, ProgressEvent, RealRunner, ResumeStatus,
-    check_resumable, classify_inputs, detect_nstool, detect_prod_keys, expand_user_path,
-    is_nup_path, max_key_generation_in_keys,
+    APP_NAME, APP_VERSION, InputBatchKind, ProgressEvent, ResumeStatus, check_resumable,
+    classify_inputs, detect_prod_keys, expand_user_path, is_nup_path, max_key_generation_in_keys,
 };
 use nxtract_core::nup::{NupContainer, extract_nups};
 use nxtract_core::switch::{
@@ -37,26 +36,16 @@ use sha2::{Digest, Sha256};
 
 const HASH_BUF_SIZE: usize = 256 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExtractBackendCli {
-    Nstool,
-    Native,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
     Help,
     Version,
     Detect {
-        nstool: Option<PathBuf>,
         keys: Option<PathBuf>,
     },
     Inspect {
         inputs: Vec<PathBuf>,
-        nstool: Option<PathBuf>,
         keys: Option<PathBuf>,
-        tree: bool,
-        native: bool,
     },
     Status {
         output: PathBuf,
@@ -65,9 +54,7 @@ enum CliCommand {
     Extract {
         inputs: Vec<PathBuf>,
         output: PathBuf,
-        nstool: Option<PathBuf>,
         keys: Option<PathBuf>,
-        backend: ExtractBackendCli,
         partition: Option<String>,
         verify: bool,
         quiet: bool,
@@ -82,36 +69,31 @@ enum CliCommand {
 fn print_help() {
     println!(
         "{APP_NAME} CLI {APP_VERSION}
-Headless extraction and differential testing tool for {APP_NAME}.
+Pure-Rust headless extraction and inspection tool for Nintendo Switch packages.
 
 USAGE:
     nxtract-cli <COMMAND> [OPTIONS]
 
 COMMANDS:
     extract <INPUT>... -o <OUTPUT>
-        Extract .nsp, .nsz, .xci, .xcz, or .nup files.
+        Extract .nsp, .nsz, .xci, .xcz, or .nup files in pure Rust.
         Options:
           -o, --output <DIR>    Output directory (must be new, empty, or resumable)
-          --backend <MODE>      Extraction backend: native (default, pure Rust) or nstool
           --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
-          --nstool <PATH>       Override path to nstool executable (only for --backend nstool)
           --keys <PATH>         Override path to prod.keys
           --no-verify           Skip SHA-256 verification for .nup extraction
           -q, --quiet           Suppress progress updates (still prints errors)
 
     inspect <INPUT>...
-        Show metadata for .nup (pure Rust) or Switch package files.
+        Inspect .nup, .nsp, .nsz, .xci, .xcz, .nca, .romfs, .nacp, .tik, .cert,
+        .npdm, .nso, .nro, .ini, .kip, .nax0, .pk11, .pk21, or save files.
         Options:
-          --native              Inspect container tree natively in pure Rust (PFS0/HFS0/XCI)
-          --tree                Print filesystem tree via nstool for NSP/NSZ/XCI/XCZ
-          --nstool <PATH>       Override path to nstool executable
-          --keys <PATH>         Override path to prod.keys
+          --keys <PATH>         Path to prod.keys (decrypts CNMT/NACP/NCA metadata)
 
     detect
-        Show detected config.json, nstool, prod.keys, and max key generation.
+        Show detected config.json, prod.keys, and max key generation.
         (Never prints secret key values.)
         Options:
-          --nstool <PATH>       Check a specific nstool executable
           --keys <PATH>         Check a specific prod.keys file
 
     status <OUTPUT> <INPUT>...
@@ -119,7 +101,6 @@ COMMANDS:
 
     verify <DIR_A> <DIR_B>
         Compare two extracted directory trees (relative paths, sizes, SHA-256).
-        Useful for differential testing pure-Rust extraction against nstool.
         Options:
           --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
 
@@ -155,34 +136,27 @@ fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a s
 }
 
 fn parse_detect(args: &[String]) -> Result<CliCommand, String> {
-    let mut nstool = None;
     let mut keys = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
             "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
             "-h" | "--help" => return Ok(CliCommand::Help),
             other => return Err(format!("Unexpected argument for detect: {other}")),
         }
         i += 1;
     }
-    Ok(CliCommand::Detect { nstool, keys })
+    Ok(CliCommand::Detect { keys })
 }
 
 fn parse_inspect(args: &[String]) -> Result<CliCommand, String> {
     let mut inputs = Vec::new();
-    let mut nstool = None;
     let mut keys = None;
-    let mut tree = false;
-    let mut native = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
             "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
-            "--tree" => tree = true,
-            "--native" => native = true,
+            "--native" | "--tree" => {}
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--" => {
                 for rem in &args[i + 1..] {
@@ -200,13 +174,7 @@ fn parse_inspect(args: &[String]) -> Result<CliCommand, String> {
     if inputs.is_empty() {
         return Err("inspect requires at least one input file.".to_string());
     }
-    Ok(CliCommand::Inspect {
-        inputs,
-        nstool,
-        keys,
-        tree,
-        native,
-    })
+    Ok(CliCommand::Inspect { inputs, keys })
 }
 
 fn parse_status(args: &[String]) -> Result<CliCommand, String> {
@@ -230,9 +198,7 @@ fn parse_status(args: &[String]) -> Result<CliCommand, String> {
 fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
     let mut inputs = Vec::new();
     let mut output = None;
-    let mut nstool = None;
     let mut keys = None;
-    let mut backend = ExtractBackendCli::Native;
     let mut partition = None;
     let mut verify = true;
     let mut quiet = false;
@@ -242,22 +208,9 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
             "-o" | "--output" => {
                 output = Some(expand_user_path(take_value(args, &mut i, "--output")?));
             }
-            "--backend" => {
-                let val = take_value(args, &mut i, "--backend")?;
-                backend = match val.to_ascii_lowercase().as_str() {
-                    "native" => ExtractBackendCli::Native,
-                    "nstool" => ExtractBackendCli::Nstool,
-                    other => {
-                        return Err(format!(
-                            "Unknown --backend value: {other:?} (expected 'native' or 'nstool')"
-                        ));
-                    }
-                };
-            }
             "--partition" => {
                 partition = Some(take_value(args, &mut i, "--partition")?.to_string());
             }
-            "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
             "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
             "--no-verify" => verify = false,
             "-q" | "--quiet" => quiet = true,
@@ -282,9 +235,7 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Extract {
         inputs,
         output,
-        nstool,
         keys,
-        backend,
         partition,
         verify,
         quiet,
@@ -314,23 +265,9 @@ fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
-fn resolve_tools(
-    nstool_override: Option<&Path>,
-    keys_override: Option<&Path>,
-) -> (Option<PathBuf>, Option<PathBuf>) {
+fn resolve_keys(keys_override: Option<&Path>) -> Option<PathBuf> {
     let cfg = load_config();
-
-    let tool = nstool_override
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            cfg.nstool_path
-                .as_deref()
-                .map(expand_user_path)
-                .filter(|p| p.is_file())
-        })
-        .or_else(detect_nstool);
-
-    let keys = keys_override
+    keys_override
         .map(Path::to_path_buf)
         .or_else(|| {
             cfg.keys_path
@@ -338,9 +275,7 @@ fn resolve_tools(
                 .map(expand_user_path)
                 .filter(|p| p.is_file())
         })
-        .or_else(|| detect_prod_keys(tool.as_deref()));
-
-    (tool, keys)
+        .or_else(detect_prod_keys)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -368,9 +303,9 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn cmd_detect(nstool_override: Option<&Path>, keys_override: Option<&Path>) -> Result<(), String> {
+fn cmd_detect(keys_override: Option<&Path>) -> Result<(), String> {
     let cfg_path = config_path();
-    let (tool, keys) = resolve_tools(nstool_override, keys_override);
+    let keys = resolve_keys(keys_override);
 
     println!(
         "config.json: {}",
@@ -385,18 +320,7 @@ fn cmd_detect(nstool_override: Option<&Path>, keys_override: Option<&Path>) -> R
             })
             .unwrap_or_else(|| "(unavailable)".to_string())
     );
-    println!(
-        "nstool:      {}",
-        tool.as_ref()
-            .map(|p| {
-                if p.is_file() {
-                    p.display().to_string()
-                } else {
-                    format!("{} (not found)", p.display())
-                }
-            })
-            .unwrap_or_else(|| "(not found)".to_string())
-    );
+    println!("backend:     pure Rust (built-in)");
     match keys {
         Some(ref p) if p.is_file() => {
             let kg = max_key_generation_in_keys(p)
@@ -834,19 +758,7 @@ fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(),
     }
 }
 
-fn cmd_inspect(
-    inputs: &[PathBuf],
-    nstool_override: Option<&Path>,
-    keys_override: Option<&Path>,
-    tree: bool,
-    native: bool,
-) -> Result<(), String> {
-    let (tool, keys) = if tree && !native {
-        resolve_tools(nstool_override, keys_override)
-    } else {
-        (None, None)
-    };
-
+fn cmd_inspect(inputs: &[PathBuf], keys_override: Option<&Path>) -> Result<(), String> {
     for (idx, path) in inputs.iter().enumerate() {
         if idx > 0 {
             println!();
@@ -907,42 +819,7 @@ fn cmd_inspect(
             continue;
         }
 
-        if native {
-            inspect_native_container(path, keys_override)?;
-        } else if tree {
-            let nstool = tool
-                .as_deref()
-                .filter(|p| p.is_file())
-                .ok_or_else(|| "nstool not found; pass --nstool <PATH>.".to_string())?;
-            let keys_path = keys
-                .as_deref()
-                .filter(|p| p.is_file())
-                .ok_or_else(|| "prod.keys not found; pass --keys <PATH>.".to_string())?;
-            let output = Command::new(nstool)
-                .arg("-k")
-                .arg(keys_path)
-                .arg("--fstree")
-                .arg(path)
-                .output()
-                .map_err(|e| format!("Failed to run nstool: {e}"))?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            print!("{stdout}");
-            if !stderr.is_empty() {
-                eprint!("{stderr}");
-            }
-            if !output.status.success() {
-                return Err(format!(
-                    "nstool exited with status {:?} on {}",
-                    output.status.code(),
-                    path.display()
-                ));
-            }
-        } else {
-            println!(
-                "  (Pass --native for pure-Rust tree listing, or --tree with nstool and prod.keys.)"
-            );
-        }
+        inspect_native_container(path, keys_override)?;
     }
     Ok(())
 }
@@ -1019,13 +896,10 @@ fn extract_xci_partitions(input: &Path, output: &Path, partition: &str) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cmd_extract(
     inputs: &[PathBuf],
     output: &Path,
-    nstool_override: Option<&Path>,
     keys_override: Option<&Path>,
-    backend: ExtractBackendCli,
     partition: Option<&str>,
     verify: bool,
     quiet: bool,
@@ -1071,9 +945,8 @@ fn cmd_extract(
 
     if batch_kind == InputBatchKind::NupOnly {
         extract_nups(inputs, output, verify, &cancelled, &mut log, &mut progress)?;
-    } else if backend == ExtractBackendCli::Native {
-        let (_, keys) = resolve_tools(nstool_override, keys_override);
-        let keys_path = keys
+    } else {
+        let keys_path = resolve_keys(keys_override)
             .filter(|p| p.is_file())
             .ok_or_else(|| "prod.keys not found. Pass --keys <PATH>.".to_string())?;
         extract_switch_packages_native(
@@ -1084,24 +957,6 @@ fn cmd_extract(
             &mut log,
             &mut progress,
         )?;
-    } else {
-        let (tool, keys) = resolve_tools(nstool_override, keys_override);
-        let tool_path = tool
-            .filter(|p| p.is_file())
-            .ok_or_else(|| "nstool not found. Install it or pass --nstool <PATH>.".to_string())?;
-        let keys_path = keys
-            .filter(|p| p.is_file())
-            .ok_or_else(|| "prod.keys not found. Pass --keys <PATH>.".to_string())?;
-        let mut extractor = Extractor::new(
-            tool_path,
-            keys_path,
-            output.to_path_buf(),
-            cancelled,
-            RealRunner,
-            log,
-            progress,
-        );
-        extractor.extract(inputs)?;
     }
 
     println!(
@@ -1234,30 +1089,20 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{APP_NAME} CLI {APP_VERSION}");
             Ok(())
         }
-        CliCommand::Detect { nstool, keys } => cmd_detect(nstool.as_deref(), keys.as_deref()),
-        CliCommand::Inspect {
-            inputs,
-            nstool,
-            keys,
-            tree,
-            native,
-        } => cmd_inspect(&inputs, nstool.as_deref(), keys.as_deref(), tree, native),
+        CliCommand::Detect { keys } => cmd_detect(keys.as_deref()),
+        CliCommand::Inspect { inputs, keys } => cmd_inspect(&inputs, keys.as_deref()),
         CliCommand::Status { output, inputs } => cmd_status(&output, &inputs),
         CliCommand::Extract {
             inputs,
             output,
-            nstool,
             keys,
-            backend,
             partition,
             verify,
             quiet,
         } => cmd_extract(
             &inputs,
             &output,
-            nstool.as_deref(),
             keys.as_deref(),
-            backend,
             partition.as_deref(),
             verify,
             quiet,
@@ -1297,8 +1142,6 @@ mod tests {
             "update.nsz",
             "-o",
             "out_dir",
-            "--nstool",
-            "/bin/nstool",
             "--keys",
             "/tmp/prod.keys",
             "--no-verify",
@@ -1310,9 +1153,7 @@ mod tests {
             CliCommand::Extract {
                 inputs: vec![PathBuf::from("base.nsp"), PathBuf::from("update.nsz")],
                 output: PathBuf::from("out_dir"),
-                nstool: Some(PathBuf::from("/bin/nstool")),
                 keys: Some(PathBuf::from("/tmp/prod.keys")),
-                backend: ExtractBackendCli::Native,
                 partition: None,
                 verify: false,
                 quiet: true,
@@ -1330,23 +1171,10 @@ mod tests {
     #[test]
     fn test_parse_inspect_status_verify_detect() {
         assert_eq!(
-            parse_args(&s(&["inspect", "--tree", "a.xci"])).unwrap(),
-            CliCommand::Inspect {
-                inputs: vec![PathBuf::from("a.xci")],
-                nstool: None,
-                keys: None,
-                tree: true,
-                native: false,
-            }
-        );
-        assert_eq!(
             parse_args(&s(&["inspect", "--native", "a.nsp"])).unwrap(),
             CliCommand::Inspect {
                 inputs: vec![PathBuf::from("a.nsp")],
-                nstool: None,
                 keys: None,
-                tree: false,
-                native: true,
             }
         );
         assert_eq!(
@@ -1366,10 +1194,7 @@ mod tests {
         );
         assert_eq!(
             parse_args(&s(&["detect"])).unwrap(),
-            CliCommand::Detect {
-                nstool: None,
-                keys: None,
-            }
+            CliCommand::Detect { keys: None }
         );
     }
 

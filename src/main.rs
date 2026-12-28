@@ -26,8 +26,8 @@ use gpui_kit::*;
 
 use nxtract_core::config::{AppConfig, ThemePref, load_config, save_config};
 use nxtract_core::extractor::{
-    APP_NAME, APP_VERSION, ResumeStatus, check_resumable, detect_nstool, detect_prod_keys,
-    expand_user_path, is_nup_path, is_switch_package_path,
+    APP_NAME, APP_VERSION, ResumeStatus, check_resumable, detect_prod_keys, expand_user_path,
+    is_nup_path, is_switch_package_path,
 };
 
 use ui::{
@@ -68,7 +68,6 @@ struct ResumeCache {
 
 struct UnpackerApp {
     screen: AppScreen,
-    tool_input: Entity<InputState>,
     keys_input: Entity<InputState>,
     output_input: Entity<InputState>,
     auto_output_path: Option<String>,
@@ -157,34 +156,18 @@ impl UnpackerApp {
         });
         apply_theme_pref(initial_theme, window, cx);
 
-        let saved_tool = saved
-            .nstool_path
-            .as_deref()
-            .map(expand_user_path)
-            .filter(|p| p.is_file());
-        let resolved_tool = saved_tool.or_else(detect_nstool);
-
         let saved_keys = saved
             .keys_path
             .as_deref()
             .map(expand_user_path)
             .filter(|p| p.is_file());
-        let resolved_keys = saved_keys.or_else(|| detect_prod_keys(resolved_tool.as_deref()));
+        let resolved_keys = saved_keys.or_else(detect_prod_keys);
 
-        let tool_default = resolved_tool
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let keys_default = resolved_keys
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let tool_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional (native Rust extraction is built in)")
-                .default_value(tool_default)
-        });
         let keys_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Path to prod.keys")
@@ -218,7 +201,6 @@ impl UnpackerApp {
         });
         Self {
             screen: AppScreen::Ready,
-            tool_input,
             keys_input,
             output_input,
             auto_output_path: None,
@@ -302,14 +284,12 @@ impl UnpackerApp {
     }
 
     fn persist_config(&self, cx: &App) {
-        let tool = self.tool_input.read(cx).value().trim().to_string();
         let keys = self.keys_input.read(cx).value().trim().to_string();
         let (last_output, last_inputs) = match &self.pending_session {
             Some((out, ins)) => (Some(out.clone()), ins.clone()),
             None => (None, Vec::new()),
         };
         save_config(&AppConfig {
-            nstool_path: (!tool.is_empty()).then_some(tool),
             keys_path: (!keys.is_empty()).then_some(keys),
             theme: Some(self.theme_pref),
             last_output,

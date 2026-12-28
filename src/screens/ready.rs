@@ -24,7 +24,6 @@ impl UnpackerApp {
     ) -> Div {
         let output_entity = self.output_input.clone();
         let output_raw = self.output_input.read(cx).value().trim().to_string();
-        let _ = &self.tool_input;
         let keys_raw = self.keys_input.read(cx).value().trim().to_string();
 
         let batch_kind = classify_inputs(&self.nsp_paths);

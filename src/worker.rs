@@ -308,7 +308,6 @@ impl UnpackerApp {
         if self.running {
             return;
         }
-        let tool_raw = self.tool_input.read(cx).value().to_string();
         let keys_raw = self.keys_input.read(cx).value().to_string();
         let output_raw = self.output_input.read(cx).value().to_string();
 
@@ -375,7 +374,6 @@ impl UnpackerApp {
             return;
         }
 
-        let _ = tool_raw;
         let keys = expand_user_path(&keys_raw);
         let output = expand_user_path(&output_raw);
         let inputs = self.nsp_paths.clone();
@@ -423,7 +421,7 @@ impl UnpackerApp {
         thread::spawn(move || {
             let log_tx = tx.clone();
             let prog_tx = tx.clone();
-            let mut extractor = Extractor::new_native(
+            let mut extractor = Extractor::new(
                 keys,
                 output.clone(),
                 cancelled,
@@ -438,10 +436,7 @@ impl UnpackerApp {
                 Ok(()) => {
                     let _ = tx.send(WorkerMessage::Done(output));
                 }
-                Err(mut detail) => {
-                    if let Some(work) = extractor.work {
-                        detail.push_str(&format!("\nWorking files retained: {}", work.display()));
-                    }
+                Err(detail) => {
                     let _ = tx.send(WorkerMessage::Error(detail));
                 }
             }

@@ -9,9 +9,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use nxtract_core::extractor::{
-    APP_NAME, APP_VERSION, detect_nstool, detect_prod_keys, parse_nsp_paths,
-};
+use nxtract_core::extractor::{APP_NAME, APP_VERSION, detect_prod_keys, parse_nsp_paths};
 
 use crate::UnpackerApp;
 
@@ -110,87 +108,52 @@ impl UnpackerApp {
     }
 
     pub(crate) fn open_tools_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tool_input = self.tool_input.clone();
         let keys_input = self.keys_input.clone();
         let app_weak = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, _, _| {
-            let tool_for_browse = tool_input.clone();
             let keys_for_browse = keys_input.clone();
-            let app_for_tool = app_weak.clone();
             let app_for_keys = app_weak.clone();
             let app_for_auto = app_weak.clone();
             let app_for_done = app_weak.clone();
-            let tool_for_auto = tool_input.clone();
             let keys_for_auto = keys_input.clone();
 
             dialog
-                .title("Tools & keys")
+                .title("Keys")
                 .overlay(true)
                 .overlay_closable(true)
                 .close_button(false)
                 .w(px(620.0))
                 .child(
-                    v_flex()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(Label::new("NSTool executable").text_sm().font_medium())
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(div().flex_1().child(Input::new(&tool_input)))
-                                        .child(
-                                            clickable_button("dlg-browse-tool", false)
-                                                .label("Browse…")
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(app) = app_for_tool.upgrade() {
-                                                        app.update(cx, |this, cx| {
-                                                            this.browse_path(
-                                                                tool_for_browse.clone(),
-                                                                false,
-                                                                true,
-                                                                "Select NSTool executable",
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(Label::new("prod.keys").text_sm().font_medium())
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(div().flex_1().child(Input::new(&keys_input)))
-                                        .child(
-                                            clickable_button("dlg-browse-keys", false)
-                                                .label("Browse…")
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(app) = app_for_keys.upgrade() {
-                                                        app.update(cx, |this, cx| {
-                                                            this.browse_path(
-                                                                keys_for_browse.clone(),
-                                                                false,
-                                                                true,
-                                                                "Select prod.keys",
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        ),
-                                ),
-                        ),
+                    v_flex().gap_3().child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new("prod.keys").text_sm().font_medium())
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().child(Input::new(&keys_input)))
+                                    .child(
+                                        clickable_button("dlg-browse-keys", false)
+                                            .label("Browse…")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(app) = app_for_keys.upgrade() {
+                                                    app.update(cx, |this, cx| {
+                                                        this.browse_path(
+                                                            keys_for_browse.clone(),
+                                                            false,
+                                                            true,
+                                                            "Select prod.keys",
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    ),
                 )
                 .footer(
                     DialogFooter::new()
@@ -198,14 +161,7 @@ impl UnpackerApp {
                             clickable_button("dlg-auto-detect", false)
                                 .label("Auto-detect")
                                 .on_click(move |_, window, cx| {
-                                    let detected_tool = detect_nstool();
-                                    let detected_keys = detect_prod_keys(detected_tool.as_deref());
-                                    if let Some(t) = detected_tool {
-                                        let s = t.to_string_lossy().into_owned();
-                                        tool_for_auto
-                                            .update(cx, |st, cx| st.set_value(s, window, cx));
-                                    }
-                                    if let Some(k) = detected_keys {
+                                    if let Some(k) = detect_prod_keys() {
                                         let s = k.to_string_lossy().into_owned();
                                         keys_for_auto
                                             .update(cx, |st, cx| st.set_value(s, window, cx));
@@ -239,14 +195,11 @@ impl UnpackerApp {
     pub(crate) fn open_credits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let credits_body = format!(
             "{APP_NAME} {APP_VERSION}\n\
+            Pure-Rust Nintendo Switch package extractor (.nsp, .nsz, .xci, .xcz, .nup).\n\
             Cross-platform Rust/GPUI rewrite following https://github.com/adombs/nsp-unpacker\n\
             Original NSP Unpacker copyright (c) 2026 adombs (MIT License).\n\
             This is an independent project and is not affiliated with or endorsed by the original author.\n\n\
-            Extraction powered by Nintendo Switch Tool (NSTool).\n\
-            Original author: Jack (jakcron)\n\
-            https://github.com/jakcron/nstool\n\n\
-            This application provides a GUI and automation around the separate NSTool executable.\n\
-            No endorsement by the NSTool author is implied.\n\n\
+            Format design inspired by Switchbrew specifications and NSTool (MIT License).\n\n\
             --- NXtract license ---\n\n\
             {}\n\n\
             --- NSTool-MIT.txt ---\n\n\
