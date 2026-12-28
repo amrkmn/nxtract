@@ -45,7 +45,7 @@ exec "${HERE}/usr/bin/nxtract" "$@"
 EOF
 chmod +x AppDir/AppRun
 
-if [[ "${TARGET}" == *arm64* ]] || [[ "$(uname -m)" == "aarch64" ]]; then
+if [[ "${TARGET}" == *aarch64* ]] || [[ "${TARGET}" == *arm64* ]] || [[ "$(uname -m)" == "aarch64" ]]; then
   APPIMAGE_ARCH="aarch64"
 else
   APPIMAGE_ARCH="x86_64"

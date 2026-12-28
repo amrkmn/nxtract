@@ -1,6 +1,6 @@
 # NXtract
 
-A pure-Rust desktop app and CLI for unpacking Nintendo Switch `.nsp`, `.nsz`, `.xci`, `.xcz`, and `.nup` files into RomFS and ExeFS — with zero external tool dependencies. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`, `arm64`).
+A pure-Rust desktop app and CLI for unpacking Nintendo Switch `.nsp`, `.nsz`, `.xci`, `.xcz`, and `.nup` files into RomFS and ExeFS — with zero external tool dependencies. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, `aarch64`).
 
 > This is an independent Rust rewrite inspired by [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker). It is not affiliated with the original author.
 
@@ -8,9 +8,9 @@ A pure-Rust desktop app and CLI for unpacking Nintendo Switch `.nsp`, `.nsz`, `.
 
 Download a build from [Releases](https://github.com/amrkmn/nxtract/releases):
 
-- **Linux (`x86_64` & `arm64`):** `.AppImage` or `.tar.gz`
-- **macOS (Apple Silicon):** `.tar.gz`
-- **Windows (`x86_64` & `arm64`):** `.zip`
+- **Linux (`x86_64` & `aarch64`):** `.AppImage` or `.tar.gz`
+- **macOS (`aarch64` / Apple Silicon):** `.tar.gz`
+- **Windows (`x86_64` & `aarch64`):** `.zip`
 
 No external `nstool` binary is required. For Switch packages (`.nsp`, `.nsz`, `.xci`, `.xcz`), supply your own `prod.keys` (auto-detected from `~/.switch/prod.keys`, emulator folders, or next to the binary). `.nup` archives require no keys at all.
 

@@ -25,11 +25,11 @@ jobs:
             bin: nxtract
             ext: tar.gz
           - os: ubuntu-24.04-arm
-            target: linux-arm64
+            target: linux-aarch64
             bin: nxtract
             ext: tar.gz
           - os: macos-latest
-            target: macos-arm64
+            target: macos-aarch64
             bin: nxtract
             ext: tar.gz
           - os: windows-latest
@@ -37,7 +37,7 @@ jobs:
             bin: nxtract.exe
             ext: zip
           - os: windows-11-arm
-            target: windows-arm64
+            target: windows-aarch64
             bin: nxtract.exe
             ext: zip
 
