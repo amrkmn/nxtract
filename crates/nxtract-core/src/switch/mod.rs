@@ -1,7 +1,10 @@
+pub mod cnmt;
 pub mod crypto;
 pub mod io;
 pub mod keys;
+pub mod nca;
 pub mod pfs;
+pub mod ticket;
 pub mod xci;
 
 use std::io::{self as stdio, Read, Seek, SeekFrom};

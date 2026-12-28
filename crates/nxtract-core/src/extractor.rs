@@ -427,59 +427,39 @@ pub fn parse_cnmt(path: &Path, ncas: &HashMap<String, PathBuf>) -> Result<Title,
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     let data = fs::read(path).map_err(|e| format!("Failed to read {name}: {e}"))?;
-    if data.len() < 32 {
-        return Err(format!("Truncated metadata: {name}"));
-    }
+    let cnmt = crate::switch::cnmt::Cnmt::parse(&data).map_err(|e| format!("{e} ({name})"))?;
 
-    let title_id = u64::from_le_bytes(data[0..8].try_into().unwrap());
-    let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    let kind = data[12];
-    let extra = u16::from_le_bytes(data[14..16].try_into().unwrap()) as usize;
-    let count = u16::from_le_bytes(data[16..18].try_into().unwrap()) as usize;
-
+    let kind = cnmt.meta_type.as_u8();
     if !matches!(kind, 0x80..=0x82) {
         return Err(format!(
             "Unsupported title metadata type 0x{kind:02X} in {name}"
         ));
     }
-
-    let start = 32 + extra;
-    if start + count * 56 > data.len() {
-        return Err(format!("Truncated content list: {name}"));
-    }
-    if kind != 0x80 && extra < 8 {
-        return Err(format!("Missing application ID: {name}"));
-    }
-
-    let application_id = if kind == 0x80 {
-        title_id
-    } else {
-        u64::from_le_bytes(data[32..40].try_into().unwrap())
-    };
+    let application_id = cnmt
+        .application_id
+        .ok_or_else(|| format!("Missing application ID: {name}"))?;
 
     let mut contents = Vec::new();
-    for i in 0..count {
-        let offset = start + i * 56;
-        let content_id = hex_lower(&data[offset + 32..offset + 48]);
-        let content_kind = data[offset + 54];
-        let index = data[offset + 55];
+    for entry in &cnmt.contents {
+        let content_kind = entry.content_type.as_u8();
         // Control/manual/legal/delta NCAs do not hold requested files.
         if content_kind != 1 && content_kind != 2 {
             continue;
         }
+        let content_id = entry.content_id_hex();
         let nca_path = ncas
             .get(&content_id)
             .ok_or_else(|| format!("Missing content NCA {content_id}.nca ({name})"))?;
         contents.push(Content {
             path: nca_path.clone(),
             kind: content_kind,
-            index,
+            index: entry.id_offset,
         });
     }
 
     Ok(Title {
-        title_id,
-        version,
+        title_id: cnmt.title_id,
+        version: cnmt.version,
         kind,
         application_id,
         contents,

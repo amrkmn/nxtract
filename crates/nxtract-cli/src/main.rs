@@ -16,7 +16,10 @@ use nxtract_core::extractor::{
 use nxtract_core::nup::{NupContainer, extract_nups};
 use nxtract_core::switch::{
     FormatKind, detect_format,
+    keys::KeySet,
+    nca::Nca,
     pfs::{Hfs0, Pfs0},
+    ticket::TitleKeyStore,
     xci::Xci,
 };
 use sha2::{Digest, Sha256};
@@ -372,15 +375,39 @@ fn cmd_detect(nstool_override: Option<&Path>, keys_override: Option<&Path>) -> R
     Ok(())
 }
 
-fn inspect_native_container(path: &Path) -> Result<(), String> {
+fn print_cnmt_summary(name: &str, cnmt: &nxtract_core::switch::cnmt::Cnmt) {
+    println!("[CNMT] {name}");
+    println!("  TitleId:       {:016x}", cnmt.title_id);
+    println!("  Version:       {}", cnmt.version);
+    println!("  Type:          {}", cnmt.meta_type.label());
+    if let Some(app_id) = cnmt.application_id {
+        println!("  ApplicationId: {app_id:016x}");
+    }
+    println!("  Contents:      {}", cnmt.contents.len());
+    for entry in &cnmt.contents {
+        println!(
+            "    - {:<16} {} ({})",
+            entry.content_type.label(),
+            entry.content_id_hex(),
+            format_bytes(entry.size)
+        );
+    }
+}
+
+fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(), String> {
     let mut file =
         File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
     let kind = detect_format(&mut file)
         .map_err(|e| format!("Failed to detect format of {}: {e}", path.display()))?;
 
+    let keyset = match keys_path {
+        Some(kp) => Some(KeySet::from_file(kp)?),
+        None => None,
+    };
+
     match kind {
         FormatKind::Pfs0 => {
-            let pfs = Pfs0::open(file)?;
+            let mut pfs = Pfs0::open(file)?;
             println!("[PartitionFs]");
             println!("  Type:        PFS0");
             println!("  FileNum:     {}", pfs.entries().len());
@@ -388,6 +415,27 @@ fn inspect_native_container(path: &Path) -> Result<(), String> {
             println!(" Root:/");
             for entry in pfs.entries() {
                 println!("  {}", entry.name);
+            }
+            if let Some(ref ks) = keyset {
+                let mut tks = TitleKeyStore::from_keyset(ks);
+                let names: Vec<String> = pfs.entries().iter().map(|e| e.name.clone()).collect();
+                for name in &names {
+                    if name.to_ascii_lowercase().ends_with(".tik") {
+                        let mut sub = pfs.open_entry(name)?;
+                        let mut buf = Vec::new();
+                        sub.read_to_end(&mut buf)
+                            .map_err(|e| format!("Failed to read {name}: {e}"))?;
+                        tks.add_ticket_bytes(&buf, ks)?;
+                    }
+                }
+                for name in &names {
+                    if name.to_ascii_lowercase().ends_with(".cnmt.nca") {
+                        let sub = pfs.open_entry(name)?;
+                        let mut nca = Nca::open(sub, ks, &tks)?;
+                        let cnmt = nca.read_cnmt()?;
+                        print_cnmt_summary(name, &cnmt);
+                    }
+                }
             }
             Ok(())
         }
@@ -427,10 +475,36 @@ fn inspect_native_container(path: &Path) -> Result<(), String> {
             println!("  FileNum:   {total_files}");
             println!("[PartitionFs/Tree]");
             println!(" gamecard:/");
-            for (part_name, files) in partitions {
+            for (part_name, files) in &partitions {
                 println!("  {part_name}/");
                 for name in files {
                     println!("   {name}");
+                }
+            }
+
+            if let Some(ref ks) = keyset
+                && xci.root_entries().iter().any(|e| e.name == "secure")
+            {
+                let mut secure = xci.partition("secure")?;
+                let mut tks = TitleKeyStore::from_keyset(ks);
+                let sec_names: Vec<String> =
+                    secure.entries().iter().map(|e| e.name.clone()).collect();
+                for name in &sec_names {
+                    if name.to_ascii_lowercase().ends_with(".tik") {
+                        let mut sub = secure.open_entry(name)?;
+                        let mut buf = Vec::new();
+                        sub.read_to_end(&mut buf)
+                            .map_err(|e| format!("Failed to read {name}: {e}"))?;
+                        tks.add_ticket_bytes(&buf, ks)?;
+                    }
+                }
+                for name in &sec_names {
+                    if name.to_ascii_lowercase().ends_with(".cnmt.nca") {
+                        let sub = secure.open_entry(name)?;
+                        let mut nca = Nca::open(sub, ks, &tks)?;
+                        let cnmt = nca.read_cnmt()?;
+                        print_cnmt_summary(name, &cnmt);
+                    }
                 }
             }
             Ok(())
@@ -517,7 +591,7 @@ fn cmd_inspect(
         }
 
         if native {
-            inspect_native_container(path)?;
+            inspect_native_container(path, keys_override)?;
         } else if tree {
             let nstool = tool
                 .as_deref()
