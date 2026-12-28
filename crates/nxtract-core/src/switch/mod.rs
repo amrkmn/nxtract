@@ -1,24 +1,41 @@
 pub mod bktr;
+pub mod cert;
 pub mod cnmt;
 pub mod crypto;
+pub mod exec;
 pub mod extract;
+pub mod firmware;
 pub mod io;
 pub mod keys;
+pub mod nacp;
 pub mod nca;
+pub mod npdm;
 pub mod pfs;
 pub mod romfs;
 pub mod ticket;
 pub mod xci;
 
 use std::io::{self as stdio, Read, Seek, SeekFrom};
+use std::path::Path;
 
-/// Detected Switch / Switch 2 container format based on magic bytes.
+/// Detected Switch / Switch 2 format based on magic bytes (and extension fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatKind {
     Pfs0,
     Hfs0,
     Xci,
     Nup,
+    Npdm,
+    Nso0,
+    Nro0,
+    Ini1,
+    Kip1,
+    RomFs,
+    Nacp,
+    Cert,
+    Tik,
+    Cnmt,
+    Nca,
     Unknown,
 }
 
@@ -29,12 +46,23 @@ impl FormatKind {
             Self::Hfs0 => "HFS0",
             Self::Xci => "XCI",
             Self::Nup => "NUP",
+            Self::Npdm => "NPDM",
+            Self::Nso0 => "NSO0",
+            Self::Nro0 => "NRO0",
+            Self::Ini1 => "INI1",
+            Self::Kip1 => "KIP1",
+            Self::RomFs => "RomFS",
+            Self::Nacp => "NACP",
+            Self::Cert => "CERT",
+            Self::Tik => "TIK",
+            Self::Cnmt => "CNMT",
+            Self::Nca => "NCA",
             Self::Unknown => "Unknown",
         }
     }
 }
 
-/// Inspect magic bytes to identify a container format, preserving stream position.
+/// Inspect magic bytes to identify a container/asset format, preserving stream position.
 pub fn detect_format<R: Read + Seek>(reader: &mut R) -> stdio::Result<FormatKind> {
     let orig = reader.stream_position()?;
     let len = io::stream_len(reader)?;
@@ -48,8 +76,21 @@ pub fn detect_format<R: Read + Seek>(reader: &mut R) -> stdio::Result<FormatKind
             b"PFS0" => FormatKind::Pfs0,
             b"HFS0" => FormatKind::Hfs0,
             b"NUP\x01" => FormatKind::Nup,
+            b"META" => FormatKind::Npdm,
+            b"NSO0" => FormatKind::Nso0,
+            b"INI1" => FormatKind::Ini1,
+            b"KIP1" => FormatKind::Kip1,
             _ => FormatKind::Unknown,
         };
+    }
+
+    if kind == FormatKind::Unknown && len >= 0x14 {
+        let mut nro_magic = [0u8; 4];
+        reader.seek(SeekFrom::Start(0x10))?;
+        reader.read_exact(&mut nro_magic)?;
+        if &nro_magic == b"NRO0" {
+            kind = FormatKind::Nro0;
+        }
     }
 
     if kind == FormatKind::Unknown && len >= 0x104 {
@@ -61,6 +102,39 @@ pub fn detect_format<R: Read + Seek>(reader: &mut R) -> stdio::Result<FormatKind
         }
     }
 
+    if kind == FormatKind::Unknown && len >= 0x50 {
+        let mut hdr_sz = [0u8; 8];
+        reader.seek(SeekFrom::Start(0))?;
+        reader.read_exact(&mut hdr_sz)?;
+        if u64::from_le_bytes(hdr_sz) == 0x50 {
+            kind = FormatKind::RomFs;
+        }
+    }
+
     reader.seek(SeekFrom::Start(orig))?;
     Ok(kind)
+}
+
+/// Detect format using magic bytes first, falling back to file extension for headerless/encrypted formats.
+pub fn detect_format_with_path<R: Read + Seek>(
+    reader: &mut R,
+    path: &Path,
+) -> stdio::Result<FormatKind> {
+    let by_magic = detect_format(reader)?;
+    if by_magic != FormatKind::Unknown {
+        return Ok(by_magic);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    Ok(match ext.as_deref() {
+        Some("nacp") => FormatKind::Nacp,
+        Some("cert") => FormatKind::Cert,
+        Some("tik") => FormatKind::Tik,
+        Some("cnmt") => FormatKind::Cnmt,
+        Some("nca") => FormatKind::Nca,
+        Some("romfs") => FormatKind::RomFs,
+        _ => FormatKind::Unknown,
+    })
 }

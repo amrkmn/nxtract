@@ -15,12 +15,20 @@ use nxtract_core::extractor::{
 };
 use nxtract_core::nup::{NupContainer, extract_nups};
 use nxtract_core::switch::{
-    FormatKind, detect_format,
+    FormatKind,
+    cert::parse_cert_chain,
+    cnmt::{Cnmt, ContentType},
+    detect_format_with_path,
+    exec::{NroHeader, NsoHeader},
     extract::extract_switch_packages_native,
+    firmware::{Ini1, Kip1Header},
     keys::KeySet,
+    nacp::Nacp,
     nca::Nca,
+    npdm::Npdm,
     pfs::{Hfs0, Pfs0},
-    ticket::TitleKeyStore,
+    romfs::RomFs,
+    ticket::{Ticket, TitleKeyStore},
     xci::Xci,
 };
 use sha2::{Digest, Sha256};
@@ -58,6 +66,7 @@ enum CliCommand {
         nstool: Option<PathBuf>,
         keys: Option<PathBuf>,
         backend: ExtractBackendCli,
+        partition: Option<String>,
         verify: bool,
         quiet: bool,
     },
@@ -82,6 +91,7 @@ COMMANDS:
         Options:
           -o, --output <DIR>    Output directory (must be new, empty, or resumable)
           --backend <MODE>      Extraction backend: native (default, pure Rust) or nstool
+          --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
           --nstool <PATH>       Override path to nstool executable (only for --backend nstool)
           --keys <PATH>         Override path to prod.keys
           --no-verify           Skip SHA-256 verification for .nup extraction
@@ -221,6 +231,7 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
     let mut nstool = None;
     let mut keys = None;
     let mut backend = ExtractBackendCli::Native;
+    let mut partition = None;
     let mut verify = true;
     let mut quiet = false;
     let mut i = 0;
@@ -240,6 +251,9 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
                         ));
                     }
                 };
+            }
+            "--partition" => {
+                partition = Some(take_value(args, &mut i, "--partition")?.to_string());
             }
             "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
             "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
@@ -269,6 +283,7 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
         nstool,
         keys,
         backend,
+        partition,
         verify,
         quiet,
     })
@@ -417,10 +432,55 @@ fn print_cnmt_summary(name: &str, cnmt: &nxtract_core::switch::cnmt::Cnmt) {
     }
 }
 
+fn print_nacp_summary(nacp: &Nacp) {
+    println!("[NACP]");
+    if let Some((name, publisher)) = nacp.primary_title() {
+        println!("  Title:          {name}");
+        if !publisher.is_empty() {
+            println!("  Publisher:      {publisher}");
+        }
+    }
+    if !nacp.display_version.is_empty() {
+        println!("  DisplayVersion: {}", nacp.display_version);
+    }
+    if !nacp.product_code.is_empty() {
+        println!("  ProductCode:    {}", nacp.product_code);
+    }
+    println!("  Languages:      {}", nacp.titles.len());
+}
+
+fn try_print_control_nacp<R: Read + std::io::Seek>(
+    nca_reader: R,
+    ks: &KeySet,
+    tks: &TitleKeyStore,
+) {
+    let Ok(mut nca) = Nca::open(nca_reader, ks, tks) else {
+        return;
+    };
+    let Ok(mut romfs) = nca.open_romfs_section(0) else {
+        return;
+    };
+    let Some(idx) = romfs.files().iter().position(|f| {
+        f.rel_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case("control.nacp")
+    }) else {
+        return;
+    };
+    if let Ok(mut sub) = romfs.open_file(idx) {
+        let mut buf = Vec::new();
+        if sub.read_to_end(&mut buf).is_ok()
+            && let Ok(nacp) = Nacp::parse(&buf)
+        {
+            print_nacp_summary(&nacp);
+        }
+    }
+}
+
 fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(), String> {
     let mut file =
         File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-    let kind = detect_format(&mut file)
+    let kind = detect_format_with_path(&mut file, path)
         .map_err(|e| format!("Failed to detect format of {}: {e}", path.display()))?;
 
     let keyset = match keys_path {
@@ -451,12 +511,25 @@ fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(),
                         tks.add_ticket_bytes(&buf, ks)?;
                     }
                 }
+                let mut control_ids = Vec::new();
                 for name in &names {
                     if name.to_ascii_lowercase().ends_with(".cnmt.nca") {
                         let sub = pfs.open_entry(name)?;
                         let mut nca = Nca::open(sub, ks, &tks)?;
                         let cnmt = nca.read_cnmt()?;
+                        for c in &cnmt.contents {
+                            if c.content_type == ContentType::Control {
+                                control_ids.push(format!("{}.nca", c.content_id_hex()));
+                            }
+                        }
                         print_cnmt_summary(name, &cnmt);
+                    }
+                }
+                for ctrl_name in control_ids {
+                    if pfs.find_entry(&ctrl_name).is_some()
+                        && let Ok(sub) = pfs.open_entry(&ctrl_name)
+                    {
+                        try_print_control_nacp(sub, ks, &tks);
                     }
                 }
             }
@@ -521,20 +594,185 @@ fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(),
                         tks.add_ticket_bytes(&buf, ks)?;
                     }
                 }
+                let mut control_ids = Vec::new();
                 for name in &sec_names {
                     if name.to_ascii_lowercase().ends_with(".cnmt.nca") {
                         let sub = secure.open_entry(name)?;
                         let mut nca = Nca::open(sub, ks, &tks)?;
                         let cnmt = nca.read_cnmt()?;
+                        for c in &cnmt.contents {
+                            if c.content_type == ContentType::Control {
+                                control_ids.push(format!("{}.nca", c.content_id_hex()));
+                            }
+                        }
                         print_cnmt_summary(name, &cnmt);
                     }
+                }
+                for ctrl_name in control_ids {
+                    if secure.find_entry(&ctrl_name).is_some()
+                        && let Ok(sub) = secure.open_entry(&ctrl_name)
+                    {
+                        try_print_control_nacp(sub, ks, &tks);
+                    }
+                }
+            }
+            Ok(())
+        }
+        FormatKind::Nacp => {
+            let nacp = Nacp::from_file(path)?;
+            print_nacp_summary(&nacp);
+            Ok(())
+        }
+        FormatKind::Cert => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let certs = parse_cert_chain(&raw)?;
+            println!("[CertChain] {} certificate(s)", certs.len());
+            for (i, c) in certs.iter().enumerate() {
+                println!(
+                    "  [{i}] {} (issuer={}, key={})",
+                    c.name,
+                    c.issuer,
+                    c.key_type.label()
+                );
+            }
+            Ok(())
+        }
+        FormatKind::Tik => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let tik = Ticket::parse(&raw)?;
+            println!("[Ticket]");
+            println!("  Issuer:       {}", tik.issuer);
+            println!("  FormatVer:    {}", tik.format_version);
+            println!("  TitleKeyType: {:?}", tik.title_key_type);
+            println!("  MasterKeyRev: 0x{:02x}", tik.master_key_revision);
+            println!("  RightsId:     {}", tik.rights_id_hex());
+            Ok(())
+        }
+        FormatKind::Cnmt => {
+            let cnmt = Cnmt::from_file(path)?;
+            print_cnmt_summary(&path.display().to_string(), &cnmt);
+            Ok(())
+        }
+        FormatKind::Npdm => {
+            let npdm = Npdm::from_file(path)?;
+            println!("[NPDM]");
+            println!("  Name:       {}", npdm.name);
+            println!("  64-bit:     {}", npdm.is_64bit);
+            if let Some(pid) = npdm.program_id {
+                println!("  ProgramId:  {pid:016x}");
+            }
+            println!("  Priority:   {}", npdm.main_thread_priority);
+            println!("  StackSize:  0x{:x}", npdm.main_thread_stack_size);
+            Ok(())
+        }
+        FormatKind::Nso0 => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let nso = NsoHeader::parse(&raw)?;
+            println!("[NSO0]");
+            println!("  ModuleId:   {}", nso.module_id_hex());
+            println!(
+                "  .text:      {} (compressed={})",
+                format_bytes(u64::from(nso.text.decompressed_size)),
+                nso.text.compressed
+            );
+            println!(
+                "  .ro:        {} (compressed={})",
+                format_bytes(u64::from(nso.ro.decompressed_size)),
+                nso.ro.compressed
+            );
+            println!(
+                "  .data:      {} (compressed={})",
+                format_bytes(u64::from(nso.data.decompressed_size)),
+                nso.data.compressed
+            );
+            println!("  .bss:       {}", format_bytes(u64::from(nso.bss_size)));
+            Ok(())
+        }
+        FormatKind::Nro0 => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let nro = NroHeader::parse(&raw)?;
+            println!("[NRO0]");
+            println!("  BuildId:    {}", nro.build_id_hex());
+            println!("  Size:       {}", format_bytes(u64::from(nro.size)));
+            println!("  HasASET:    {}", nro.aset.is_some());
+            if let Some(nacp) = nro.aset_nacp(&raw)? {
+                print_nacp_summary(&nacp);
+            }
+            Ok(())
+        }
+        FormatKind::Ini1 => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let ini = Ini1::parse(&raw)?;
+            println!("[INI1] {} KIP1 process(es)", ini.entries.len());
+            for e in &ini.entries {
+                println!(
+                    "  - {:<12} {:016x} ({})",
+                    e.header.name,
+                    e.header.title_id,
+                    format_bytes(e.header.total_size as u64)
+                );
+            }
+            Ok(())
+        }
+        FormatKind::Kip1 => {
+            let raw =
+                fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let kip = Kip1Header::parse(&raw)?;
+            println!("[KIP1]");
+            println!("  Name:       {}", kip.name);
+            println!("  TitleId:    {:016x}", kip.title_id);
+            println!("  Priority:   {}", kip.main_thread_priority);
+            println!("  TotalSize:  {}", format_bytes(kip.total_size as u64));
+            Ok(())
+        }
+        FormatKind::RomFs => {
+            let romfs = RomFs::open(file)?;
+            println!("[RomFS]");
+            println!("  Dirs:       {}", romfs.dirs().len());
+            println!("  Files:      {}", romfs.files().len());
+            println!("  TotalSize:  {}", format_bytes(romfs.total_bytes()));
+            Ok(())
+        }
+        FormatKind::Nca => {
+            let ks = keyset
+                .as_ref()
+                .ok_or_else(|| "Inspecting standalone .nca requires --keys <PATH>.".to_string())?;
+            let tks = TitleKeyStore::from_keyset(ks);
+            let nca = Nca::open(file, ks, &tks)?;
+            let h = nca.header();
+            println!("[NCA]");
+            println!("  Magic:       {}", h.magic.label());
+            println!("  ContentType: {}", h.content_type.label());
+            println!("  ProgramId:   {:016x}", h.program_id);
+            println!(
+                "  KeyGen:      {} (idx 0x{:02x})",
+                h.effective_key_generation(),
+                h.key_index()
+            );
+            if h.has_rights_id() {
+                println!("  RightsId:    {}", h.rights_id_hex());
+            }
+            for (i, fs_hdr) in h.fs_headers.iter().enumerate() {
+                if let Some(f) = fs_hdr {
+                    println!(
+                        "  Section {i}:   {:?} / {:?} / {:?} ({})",
+                        f.fs_type,
+                        f.hash_type,
+                        f.encryption_type,
+                        format_bytes(h.section_entries[i].byte_len())
+                    );
                 }
             }
             Ok(())
         }
         FormatKind::Nup => Err("Use standard inspect for .nup files.".to_string()),
         FormatKind::Unknown => Err(format!(
-            "Unsupported or unrecognized Switch container format: {}",
+            "Unsupported or unrecognized Switch format: {}",
             path.display()
         )),
     }
@@ -698,15 +936,57 @@ fn make_progress_printer(quiet: bool) -> impl FnMut(ProgressEvent) {
     }
 }
 
+fn extract_xci_partitions(input: &Path, output: &Path, partition: &str) -> Result<(), String> {
+    let file = File::open(input).map_err(|e| format!("Failed to open {}: {e}", input.display()))?;
+    let mut xci = Xci::open(file)?;
+    let target_names: Vec<String> = if partition.eq_ignore_ascii_case("all") {
+        xci.root_entries().iter().map(|e| e.name.clone()).collect()
+    } else {
+        vec![partition.to_string()]
+    };
+    fs::create_dir_all(output)
+        .map_err(|e| format!("Failed to create {}: {e}", output.display()))?;
+    for name in target_names {
+        let mut hfs = xci.partition(&name)?;
+        let part_dir = output.join(&name);
+        fs::create_dir_all(&part_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", part_dir.display()))?;
+        let entries = hfs.entries().to_vec();
+        for (i, entry) in entries.iter().enumerate() {
+            let mut sub = hfs.open_index(i)?;
+            let mut out = File::create(part_dir.join(&entry.name))
+                .map_err(|e| format!("Failed to create {}: {e}", entry.name))?;
+            io::copy(&mut sub, &mut out)
+                .map_err(|e| format!("Failed to extract {}: {e}", entry.name))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_extract(
     inputs: &[PathBuf],
     output: &Path,
     nstool_override: Option<&Path>,
     keys_override: Option<&Path>,
     backend: ExtractBackendCli,
+    partition: Option<&str>,
     verify: bool,
     quiet: bool,
 ) -> Result<(), String> {
+    if let Some(part) = partition {
+        if inputs.len() != 1 {
+            return Err("--partition requires a single .xci/.xcz input file.".to_string());
+        }
+        let started = Instant::now();
+        extract_xci_partitions(&inputs[0], output, part)?;
+        println!(
+            "Extracted partition '{part}' to {} in {:.2}s",
+            output.display(),
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
     let batch_kind = classify_inputs(inputs);
     match batch_kind {
         InputBatchKind::Empty => {
@@ -913,6 +1193,7 @@ fn run(args: &[String]) -> Result<(), String> {
             nstool,
             keys,
             backend,
+            partition,
             verify,
             quiet,
         } => cmd_extract(
@@ -921,6 +1202,7 @@ fn run(args: &[String]) -> Result<(), String> {
             nstool.as_deref(),
             keys.as_deref(),
             backend,
+            partition.as_deref(),
             verify,
             quiet,
         ),
@@ -975,6 +1257,7 @@ mod tests {
                 nstool: Some(PathBuf::from("/bin/nstool")),
                 keys: Some(PathBuf::from("/tmp/prod.keys")),
                 backend: ExtractBackendCli::Native,
+                partition: None,
                 verify: false,
                 quiet: true,
             }
