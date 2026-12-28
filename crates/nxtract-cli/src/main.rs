@@ -739,8 +739,27 @@ fn inspect_native_container(path: &Path, keys_path: Option<&Path>) -> Result<(),
             }
             for (i, fs_hdr) in h.fs_headers.iter().enumerate() {
                 if let Some(f) = fs_hdr {
+                    let mut flags = Vec::new();
+                    if f.bktr_info.is_some() {
+                        flags.push("BKTR");
+                    }
+                    if f.sparse_info.is_some() {
+                        flags.push("Sparse");
+                    }
+                    if let Some(ci) = f.compression_info {
+                        flags.push("Compressed");
+                        println!(
+                            "    CompressionInfo: offset=0x{:x} size=0x{:x} ver={} entries={}",
+                            ci.bucket_offset, ci.bucket_size, ci.version, ci.entry_count
+                        );
+                    }
+                    let flag_str = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", flags.join(", "))
+                    };
                     println!(
-                        "  Section {i}:   {:?} / {:?} / {:?} ({})",
+                        "  Section {i}:   {:?} / {:?} / {:?} ({}){flag_str}",
                         f.fs_type,
                         f.hash_type,
                         f.encryption_type,

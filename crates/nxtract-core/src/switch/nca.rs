@@ -1,7 +1,9 @@
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::switch::bktr::{PatchedRomfsReader, RelocationTable, SubsectionTable};
+use crate::switch::bktr::{
+    CompressedReader, CompressionTable, PatchedRomfsReader, RelocationTable, SubsectionTable,
+};
 use crate::switch::cnmt::Cnmt;
 use crate::switch::crypto::{
     AesCtrReader, aes_ecb_decrypt_block, decrypt_xts_switch, sha256_bytes,
@@ -250,6 +252,21 @@ impl SparseInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionInfo {
+    pub bucket_offset: u64,
+    pub bucket_size: u64,
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub entry_count: u32,
+}
+
+impl CompressionInfo {
+    pub fn is_valid(&self) -> bool {
+        &self.magic == b"BKTR" && self.bucket_size > 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsHeader {
     pub version: u16,
@@ -260,6 +277,7 @@ pub struct FsHeader {
     pub ivfc_info: Option<IvfcInfo>,
     pub bktr_info: Option<BktrPatchInfo>,
     pub sparse_info: Option<SparseInfo>,
+    pub compression_info: Option<CompressionInfo>,
     /// Upper 8 bytes of the AES-128-CTR counter (big-endian `secure_value || generation`).
     pub section_ctr: [u8; 8],
 }
@@ -379,6 +397,21 @@ impl FsHeader {
             None
         };
 
+        let ci = &raw[0x178..0x1A8];
+        let ci_magic: [u8; 4] = ci[0x10..0x14].try_into().unwrap();
+        let ci_size = u64::from_le_bytes(ci[0x08..0x10].try_into().unwrap());
+        let compression_info = if &ci_magic == b"BKTR" && ci_size > 0 {
+            Some(CompressionInfo {
+                bucket_offset: u64::from_le_bytes(ci[0x00..0x08].try_into().unwrap()),
+                bucket_size: ci_size,
+                magic: ci_magic,
+                version: u32::from_le_bytes(ci[0x14..0x18].try_into().unwrap()),
+                entry_count: u32::from_le_bytes(ci[0x18..0x1C].try_into().unwrap()),
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             version,
             fs_type,
@@ -388,6 +421,7 @@ impl FsHeader {
             ivfc_info,
             bktr_info,
             sparse_info,
+            compression_info,
             section_ctr,
         })
     }
@@ -449,6 +483,30 @@ impl<R: Read + Seek> Seek for NcaSectionReader<R> {
         match self {
             Self::Plain(r) => r.seek(pos),
             Self::Ctr(r) => r.seek(pos),
+        }
+    }
+}
+
+/// Streaming reader for an NCA section's data payload (either linear or LZ4-compressed).
+pub enum NcaDataReader<R> {
+    Linear(SubReader<R>),
+    Compressed(CompressedReader<SubReader<R>>),
+}
+
+impl<R: Read + Seek> Read for NcaDataReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Linear(r) => r.read(buf),
+            Self::Compressed(r) => r.read(buf),
+        }
+    }
+}
+
+impl<R: Read + Seek> Seek for NcaDataReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Linear(r) => r.seek(pos),
+            Self::Compressed(r) => r.seek(pos),
         }
     }
 }
@@ -800,16 +858,17 @@ impl<R: Read + Seek> Nca<R> {
         Pfs0::open(data)
     }
 
-    /// Open a standalone (non-BKTR) `RomFS` section.
+    /// Open a standalone (non-BKTR) `RomFS` section (handling compressed NCAs transparently).
     pub fn open_romfs_section(
         &mut self,
         idx: usize,
-    ) -> Result<RomFs<SubReader<NcaSectionReader<&mut R>>>, String> {
+    ) -> Result<RomFs<NcaDataReader<NcaSectionReader<&mut R>>>, String> {
         let fs_hdr = self
             .header
             .fs_headers
             .get(idx)
             .and_then(|h| h.as_ref())
+            .cloned()
             .ok_or_else(|| format!("NCA section {idx} has no FsHeader"))?;
         if fs_hdr.fs_type != FsType::RomFs {
             return Err(format!(
@@ -817,11 +876,17 @@ impl<R: Read + Seek> Nca<R> {
                 fs_hdr.fs_type
             ));
         }
+        let comp_table = self.read_compression_table(idx)?;
         let data = self.open_section_data(idx)?;
-        RomFs::open(data)
+        if let Some(ct) = comp_table {
+            RomFs::open(NcaDataReader::Compressed(CompressedReader::new(data, ct)))
+        } else {
+            RomFs::open(NcaDataReader::Linear(data))
+        }
     }
 
-    /// Open a BKTR-patched `RomFS` section by merging `self` (update NCA) with `base` (base NCA).
+    /// Open a BKTR-patched `RomFS` section by merging `self` (update NCA) with `base` (base NCA),
+    /// handling compressed NCAs transparently.
     #[allow(clippy::type_complexity)]
     pub fn open_patched_romfs_section<'a, B: Read + Seek>(
         &'a mut self,
@@ -829,7 +894,7 @@ impl<R: Read + Seek> Nca<R> {
         base: &'a mut Nca<B>,
         base_idx: usize,
     ) -> Result<
-        RomFs<SubReader<PatchedRomfsReader<NcaSectionReader<&'a mut B>, SubReader<&'a mut R>>>>,
+        RomFs<NcaDataReader<PatchedRomfsReader<NcaSectionReader<&'a mut B>, SubReader<&'a mut R>>>>,
         String,
     > {
         let sec = self
@@ -859,10 +924,6 @@ impl<R: Read + Seek> Nca<R> {
                 fs_hdr.encryption_type
             ));
         }
-        let bktr = fs_hdr
-            .bktr_info
-            .filter(BktrPatchInfo::is_valid)
-            .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
         let ivfc = fs_hdr
             .ivfc_info
             .as_ref()
@@ -871,32 +932,8 @@ impl<R: Read + Seek> Nca<R> {
             .data_level()
             .ok_or_else(|| format!("Patch NCA section {patch_idx} IVFC has no data level"))?;
 
-        if bktr.relocation_size > MAX_HASH_TABLE_SIZE || bktr.subsection_size > MAX_HASH_TABLE_SIZE
-        {
-            return Err("BKTR metadata table exceeds maximum allowed size".to_string());
-        }
-
+        let (relocation, subsection) = self.read_bktr_tables(patch_idx)?;
         let ctr_key = self.ctr_key;
-
-        // BKTR relocation and subsection tables are decrypted with standard AES-128-CTR.
-        let (rel_bytes, sub_bytes) = {
-            let enc_sub = self.open_section_encrypted(patch_idx)?;
-            let mut ctr =
-                AesCtrReader::new(enc_sub, ctr_key, fs_hdr.section_ctr, sec.byte_offset())
-                    .map_err(|e| format!("Failed to init AES-CTR for BKTR tables: {e}"))?;
-
-            let mut rel = vec![0u8; bktr.relocation_size as usize];
-            read_exact_at(&mut ctr, bktr.relocation_offset, &mut rel)
-                .map_err(|e| format!("Failed to read BKTR relocation table: {e}"))?;
-
-            let mut sub = vec![0u8; bktr.subsection_size as usize];
-            read_exact_at(&mut ctr, bktr.subsection_offset, &mut sub)
-                .map_err(|e| format!("Failed to read BKTR subsection table: {e}"))?;
-            (rel, sub)
-        };
-
-        let relocation = RelocationTable::parse(&rel_bytes)?;
-        let subsection = SubsectionTable::parse(&sub_bytes)?;
 
         let base_raw = base.open_section_raw(base_idx)?;
         let patch_enc = self.open_section_encrypted(patch_idx)?;
@@ -910,13 +947,27 @@ impl<R: Read + Seek> Nca<R> {
             relocation,
             subsection,
         );
-        let romfs_sub = SubReader::new(
+        let mut romfs_sub = SubReader::new(
             patched,
             data_level.logical_offset,
             data_level.hash_data_size,
         )
         .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))?;
-        RomFs::open(romfs_sub)
+
+        if let Some(ci) = fs_hdr.compression_info.filter(CompressionInfo::is_valid) {
+            if ci.bucket_size > MAX_HASH_TABLE_SIZE {
+                return Err("NCA compression table exceeds maximum allowed size".to_string());
+            }
+            let mut buf = vec![0u8; ci.bucket_size as usize];
+            read_exact_at(&mut romfs_sub, ci.bucket_offset, &mut buf)
+                .map_err(|e| format!("Failed to read patched NCA compression table: {e}"))?;
+            let ct = CompressionTable::parse(&buf)?;
+            RomFs::open(NcaDataReader::Compressed(CompressedReader::new(
+                romfs_sub, ct,
+            )))
+        } else {
+            RomFs::open(NcaDataReader::Linear(romfs_sub))
+        }
     }
 
     /// Decrypt and parse the `.cnmt` file inside a `Meta` NCA directly from memory.
@@ -1172,8 +1223,22 @@ impl<R: Read + Seek> Nca<R> {
             .map_err(|e| format!("Failed to open data region of NCA section {idx}: {e}"))
     }
 
+    /// Consume `self` and return an owned data reader over section `idx` (handling compression).
+    pub fn into_section_data_reader(
+        self,
+        idx: usize,
+        comp_table: Option<CompressionTable>,
+    ) -> Result<NcaDataReader<NcaSectionReader<R>>, String> {
+        let data = self.into_section_data(idx)?;
+        if let Some(ct) = comp_table {
+            Ok(NcaDataReader::Compressed(CompressedReader::new(data, ct)))
+        } else {
+            Ok(NcaDataReader::Linear(data))
+        }
+    }
+
     /// Consume `self` and `base` and return an owned BKTR-patched RomFS data stream
-    /// using pre-parsed `relocation` and `subsection` tables (ideal for parallel workers).
+    /// using pre-parsed `relocation`, `subsection`, and optional `comp_table`.
     #[allow(clippy::type_complexity)]
     pub fn into_patched_romfs_data<B: Read + Seek>(
         self,
@@ -1182,7 +1247,8 @@ impl<R: Read + Seek> Nca<R> {
         base_idx: usize,
         relocation: RelocationTable,
         subsection: SubsectionTable,
-    ) -> Result<SubReader<PatchedRomfsReader<NcaSectionReader<B>, SubReader<R>>>, String> {
+        comp_table: Option<CompressionTable>,
+    ) -> Result<NcaDataReader<PatchedRomfsReader<NcaSectionReader<B>, SubReader<R>>>, String> {
         let sec = self
             .header
             .section_entries
@@ -1218,12 +1284,101 @@ impl<R: Read + Seek> Nca<R> {
             relocation,
             subsection,
         );
-        SubReader::new(
+        let sub = SubReader::new(
             patched,
             data_level.logical_offset,
             data_level.hash_data_size,
         )
-        .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))
+        .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))?;
+        if let Some(ct) = comp_table {
+            Ok(NcaDataReader::Compressed(CompressedReader::new(sub, ct)))
+        } else {
+            Ok(NcaDataReader::Linear(sub))
+        }
+    }
+
+    /// Parse the optional `CompressionTable` from a BKTR-patched section's IVFC data layer.
+    pub fn read_patched_compression_table<B: Read + Seek>(
+        &mut self,
+        patch_idx: usize,
+        base: &mut Nca<B>,
+        base_idx: usize,
+        relocation: RelocationTable,
+        subsection: SubsectionTable,
+    ) -> Result<Option<CompressionTable>, String> {
+        let sec = self
+            .header
+            .section_entries
+            .get(patch_idx)
+            .copied()
+            .filter(|s| s.is_present())
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} is not present"))?;
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(patch_idx)
+            .and_then(|h| h.as_ref())
+            .cloned()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
+        let Some(ci) = fs_hdr.compression_info.filter(CompressionInfo::is_valid) else {
+            return Ok(None);
+        };
+        let data_level = fs_hdr
+            .ivfc_info
+            .as_ref()
+            .and_then(IvfcInfo::data_level)
+            .copied()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} missing IVFC data level"))?;
+        if ci.bucket_size > MAX_HASH_TABLE_SIZE {
+            return Err("NCA compression table exceeds maximum allowed size".to_string());
+        }
+        let ctr_key = self.ctr_key;
+        let base_raw = base.open_section_raw(base_idx)?;
+        let patch_enc = self.open_section_encrypted(patch_idx)?;
+        let patched = PatchedRomfsReader::new(
+            base_raw,
+            patch_enc,
+            ctr_key,
+            fs_hdr.section_ctr,
+            sec.byte_offset(),
+            relocation,
+            subsection,
+        );
+        let mut romfs_sub = SubReader::new(
+            patched,
+            data_level.logical_offset,
+            data_level.hash_data_size,
+        )
+        .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))?;
+        let mut buf = vec![0u8; ci.bucket_size as usize];
+        read_exact_at(&mut romfs_sub, ci.bucket_offset, &mut buf)
+            .map_err(|e| format!("Failed to read patched NCA compression table: {e}"))?;
+        CompressionTable::parse(&buf).map(Some)
+    }
+
+    /// Parse the optional `CompressionTable` (`FsHeader[0x178..0x1A8]`) for a standalone section `idx`.
+    pub fn read_compression_table(
+        &mut self,
+        idx: usize,
+    ) -> Result<Option<CompressionTable>, String> {
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(idx)
+            .and_then(|h| h.as_ref())
+            .cloned()
+            .ok_or_else(|| format!("NCA section {idx} has no FsHeader"))?;
+        let Some(ci) = fs_hdr.compression_info.filter(CompressionInfo::is_valid) else {
+            return Ok(None);
+        };
+        if ci.bucket_size > MAX_HASH_TABLE_SIZE {
+            return Err("NCA compression table exceeds maximum allowed size".to_string());
+        }
+        let mut data = self.open_section_data(idx)?;
+        let mut buf = vec![0u8; ci.bucket_size as usize];
+        read_exact_at(&mut data, ci.bucket_offset, &mut buf)
+            .map_err(|e| format!("Failed to read NCA compression table: {e}"))?;
+        CompressionTable::parse(&buf).map(Some)
     }
 
     /// Parse the BKTR `RelocationTable` and `SubsectionTable` for patch section `patch_idx`.

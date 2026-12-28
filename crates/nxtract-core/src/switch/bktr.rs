@@ -7,7 +7,9 @@ const MAX_BKTR_BUCKETS: u32 = 4096;
 const RELOCATION_ENTRY_SIZE: usize = 0x14;
 const SUBSECTION_ENTRY_SIZE: usize = 0x10;
 const SPARSE_ENTRY_SIZE: usize = 0x10;
+const COMPRESSION_ENTRY_SIZE: usize = 0x18;
 const SPARSE_HOLE_PHYS: u64 = u64::MAX;
+const MAX_COMPRESSED_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Single virtual-to-physical range in a BKTR `RelocationTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,6 +589,272 @@ impl<R: Read + Seek> Seek for SparseReader<R> {
     }
 }
 
+/// Compression method for an entry in a Switch NCA `CompressionTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionType {
+    None = 0,
+    Zero = 1,
+    Lz4 = 3,
+}
+
+impl CompressionType {
+    fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Zero),
+            3 => Ok(Self::Lz4),
+            other => Err(format!("Unsupported NCA compression type: {other}")),
+        }
+    }
+}
+
+/// Single virtual-to-physical entry in a Switch NCA `CompressionTable` (`FsHeader.compression_info`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionEntry {
+    pub virt_start: u64,
+    pub virt_end: u64,
+    pub phys_offset: u64,
+    pub compression_type: CompressionType,
+    pub phys_size: u32,
+}
+
+/// Parsed Switch NCA `CompressionTable` bucket tree (`FsHeader[0x178..0x1A8]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressionTable {
+    pub total_size: u64,
+    pub entries: Vec<CompressionEntry>,
+}
+
+impl CompressionTable {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        let (bucket_count, total_size) = parse_bktr_table_header(data, "CompressionTable")?;
+        let mut entries = Vec::new();
+        let mut prev_end = 0u64;
+
+        for b in 0..bucket_count {
+            let bucket = bucket_slice(data, b)?;
+            let num_entries = u32::from_le_bytes(bucket[0x04..0x08].try_into().unwrap()) as usize;
+            let end_offset = u64::from_le_bytes(bucket[0x08..0x10].try_into().unwrap());
+            let needed = 0x10usize
+                .checked_add(
+                    num_entries
+                        .checked_mul(COMPRESSION_ENTRY_SIZE)
+                        .ok_or_else(|| "CompressionTable bucket size overflow".to_string())?,
+                )
+                .ok_or_else(|| "CompressionTable bucket offset overflow".to_string())?;
+            if needed > BKTR_NODE_SIZE {
+                return Err(format!(
+                    "CompressionTable bucket {b} entry count {num_entries} exceeds node size"
+                ));
+            }
+
+            let mut raw = Vec::with_capacity(num_entries);
+            for i in 0..num_entries {
+                let off = 0x10 + i * COMPRESSION_ENTRY_SIZE;
+                let virt_offset = u64::from_le_bytes(bucket[off..off + 8].try_into().unwrap());
+                let phys_offset = u64::from_le_bytes(bucket[off + 8..off + 16].try_into().unwrap());
+                let comp_type = CompressionType::from_u8(bucket[off + 16])?;
+                let phys_size = u32::from_le_bytes(bucket[off + 20..off + 24].try_into().unwrap());
+                raw.push((virt_offset, phys_offset, comp_type, phys_size));
+            }
+
+            for i in 0..raw.len() {
+                let (virt_start, phys_offset, compression_type, phys_size) = raw[i];
+                let virt_end = if i + 1 < raw.len() {
+                    raw[i + 1].0
+                } else {
+                    end_offset
+                };
+                if virt_end < virt_start {
+                    return Err(format!(
+                        "CompressionTable bucket {b} entry {i} has decreasing offsets"
+                    ));
+                }
+                if virt_end == virt_start {
+                    continue;
+                }
+                if virt_start < prev_end {
+                    return Err("CompressionTable entries not sorted/disjoint".to_string());
+                }
+                prev_end = virt_end;
+                entries.push(CompressionEntry {
+                    virt_start,
+                    virt_end,
+                    phys_offset,
+                    compression_type,
+                    phys_size,
+                });
+            }
+        }
+
+        Ok(Self {
+            total_size,
+            entries,
+        })
+    }
+
+    pub fn find(&self, virt_offset: u64) -> Option<(usize, &CompressionEntry)> {
+        let idx = self
+            .entries
+            .partition_point(|e| e.virt_start <= virt_offset);
+        if idx == 0 {
+            return None;
+        }
+        let entry = &self.entries[idx - 1];
+        if virt_offset < entry.virt_end {
+            Some((idx - 1, entry))
+        } else {
+            None
+        }
+    }
+}
+
+/// Virtual `Read + Seek` reader decompressing a Switch Compressed NCA storage on the fly,
+/// with a single-block cache for fast sequential and small reads.
+pub struct CompressedReader<R> {
+    inner: R,
+    table: CompressionTable,
+    pos: u64,
+    cached_entry_idx: Option<usize>,
+    cached_block: Vec<u8>,
+}
+
+impl<R: Read + Seek> CompressedReader<R> {
+    pub fn new(inner: R, table: CompressionTable) -> Self {
+        Self {
+            inner,
+            table,
+            pos: 0,
+            cached_entry_idx: None,
+            cached_block: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.table.total_size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.total_size == 0
+    }
+
+    fn load_lz4_block(&mut self, entry_idx: usize, entry: &CompressionEntry) -> io::Result<()> {
+        if self.cached_entry_idx == Some(entry_idx) {
+            return Ok(());
+        }
+        let virt_len = usize::try_from(entry.virt_end - entry.virt_start).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "Compressed block size overflow")
+        })?;
+        let phys_len = entry.phys_size as usize;
+        if virt_len > MAX_COMPRESSED_BLOCK_SIZE || phys_len > MAX_COMPRESSED_BLOCK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Compressed NCA block too large (virt=0x{virt_len:X}, phys=0x{phys_len:X})"
+                ),
+            ));
+        }
+        let mut comp_buf = vec![0u8; phys_len];
+        self.inner.seek(SeekFrom::Start(entry.phys_offset))?;
+        self.inner.read_exact(&mut comp_buf)?;
+        let decomp = lz4_flex::block::decompress(&comp_buf, virt_len).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "LZ4 decompression failed for NCA block {entry_idx} (virt=0x{:X}, phys=0x{:X}): {e}",
+                    entry.virt_start, entry.phys_offset
+                ),
+            )
+        })?;
+        self.cached_block = decomp;
+        self.cached_entry_idx = Some(entry_idx);
+        Ok(())
+    }
+}
+
+impl<R: Read + Seek> Read for CompressedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.table.total_size {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        while total < buf.len() && self.pos < self.table.total_size {
+            let (entry_idx, entry) =
+                self.table
+                    .find(self.pos)
+                    .map(|(i, e)| (i, *e))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "CompressionTable entry not found for virtual offset 0x{:X}",
+                                self.pos
+                            ),
+                        )
+                    })?;
+
+            let delta = self.pos - entry.virt_start;
+            let avail = (entry.virt_end - self.pos) as usize;
+            let to_read = (buf.len() - total).min(avail);
+
+            match entry.compression_type {
+                CompressionType::Zero => {
+                    buf[total..total + to_read].fill(0);
+                    self.pos += to_read as u64;
+                    total += to_read;
+                }
+                CompressionType::None => {
+                    let phys_pos = entry.phys_offset.checked_add(delta).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "Compressed phys overflow")
+                    })?;
+                    self.inner.seek(SeekFrom::Start(phys_pos))?;
+                    let n = self.inner.read(&mut buf[total..total + to_read])?;
+                    if n == 0 {
+                        if total > 0 {
+                            break;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("Unexpected EOF reading uncompressed block at 0x{phys_pos:X}"),
+                        ));
+                    }
+                    self.pos += n as u64;
+                    total += n;
+                }
+                CompressionType::Lz4 => {
+                    self.load_lz4_block(entry_idx, &entry)?;
+                    let start = delta as usize;
+                    buf[total..total + to_read]
+                        .copy_from_slice(&self.cached_block[start..start + to_read]);
+                    self.pos += to_read as u64;
+                    total += to_read;
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl<R: Read + Seek> Seek for CompressedReader<R> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(delta) => i128::from(self.table.total_size) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to negative position in CompressedReader",
+            ));
+        }
+        self.pos = u64::try_from(target)
+            .unwrap_or(self.table.total_size)
+            .min(self.table.total_size);
+        Ok(self.pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -732,5 +1000,66 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"ABCDEF\x00\x00\x00\x00\x00\x00\x00\x00123456");
+    }
+
+    #[test]
+    fn test_compressed_reader_none_zero_and_lz4_blocks() {
+        let plain0 = b"HEADER_UNCOMPRESSED!";
+        let plain2 = b"lz4 compressed payload repeated repeated repeated repeated!";
+        let comp2 = lz4_flex::block::compress(plain2);
+
+        let mut phys = Vec::new();
+        phys.extend_from_slice(plain0);
+        let comp2_ofs = phys.len() as u64;
+        phys.extend_from_slice(&comp2);
+
+        let v0 = 0u64;
+        let v1 = plain0.len() as u64;
+        let v2 = v1 + 12; // 12 zero bytes
+        let v_end = v2 + plain2.len() as u64;
+
+        let mut blob = vec![0u8; 2 * BKTR_NODE_SIZE];
+        blob[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+        blob[0x08..0x10].copy_from_slice(&v_end.to_le_bytes());
+        let b = BKTR_NODE_SIZE;
+        blob[b + 0x04..b + 0x08].copy_from_slice(&3u32.to_le_bytes());
+        blob[b + 0x08..b + 0x10].copy_from_slice(&v_end.to_le_bytes());
+
+        // Entry 0: None (uncompressed)
+        let e0 = b + 0x10;
+        blob[e0..e0 + 8].copy_from_slice(&v0.to_le_bytes());
+        blob[e0 + 8..e0 + 16].copy_from_slice(&0u64.to_le_bytes());
+        blob[e0 + 16] = 0; // None
+        blob[e0 + 20..e0 + 24].copy_from_slice(&(plain0.len() as u32).to_le_bytes());
+
+        // Entry 1: Zero
+        let e1 = b + 0x10 + COMPRESSION_ENTRY_SIZE;
+        blob[e1..e1 + 8].copy_from_slice(&v1.to_le_bytes());
+        blob[e1 + 8..e1 + 16].copy_from_slice(&0u64.to_le_bytes());
+        blob[e1 + 16] = 1; // Zero
+
+        // Entry 2: LZ4
+        let e2 = b + 0x10 + 2 * COMPRESSION_ENTRY_SIZE;
+        blob[e2..e2 + 8].copy_from_slice(&v2.to_le_bytes());
+        blob[e2 + 8..e2 + 16].copy_from_slice(&comp2_ofs.to_le_bytes());
+        blob[e2 + 16] = 3; // Lz4
+        blob[e2 + 20..e2 + 24].copy_from_slice(&(comp2.len() as u32).to_le_bytes());
+
+        let table = CompressionTable::parse(&blob).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(plain0);
+        expected.extend_from_slice(&[0u8; 12]);
+        expected.extend_from_slice(plain2);
+
+        let mut reader = CompressedReader::new(Cursor::new(phys), table);
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all, expected);
+
+        // Unaligned seek crossing None -> Zero -> LZ4 boundaries
+        reader.seek(SeekFrom::Start(15)).unwrap();
+        let mut mid = [0u8; 30];
+        reader.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid[..], &expected[15..45]);
     }
 }

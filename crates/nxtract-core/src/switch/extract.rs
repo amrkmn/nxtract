@@ -102,6 +102,7 @@ fn extract_standalone_romfs<P: FnMut(ProgressEvent)>(
     progress: &mut P,
 ) -> Result<(), String> {
     let mut nca = Nca::open(src.open()?, keyset, title_keys)?;
+    let comp_table = nca.read_compression_table(sec_idx)?;
     let mut romfs = nca.open_romfs_section(sec_idx)?;
     if romfs.files().len() >= PARALLEL_ROMFS_MIN_FILES
         && romfs.total_bytes() >= PARALLEL_ROMFS_MIN_BYTES
@@ -117,7 +118,7 @@ fn extract_standalone_romfs<P: FnMut(ProgressEvent)>(
             stage,
             || {
                 let worker_nca = Nca::open(src.open()?, keyset, title_keys)?;
-                worker_nca.into_section_data(sec_idx)
+                worker_nca.into_section_data_reader(sec_idx, comp_table.clone())
             },
             cancelled,
             progress,
@@ -144,6 +145,13 @@ fn extract_patched_romfs<P: FnMut(ProgressEvent)>(
     let mut patch_nca = Nca::open(patch_src.open()?, keyset, title_keys)?;
     let (relocation, subsection) = patch_nca.read_bktr_tables(patch_idx)?;
     let mut base_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
+    let comp_table = patch_nca.read_patched_compression_table(
+        patch_idx,
+        &mut base_nca,
+        base_idx,
+        relocation.clone(),
+        subsection.clone(),
+    )?;
 
     let (dirs, files, total_bytes) = {
         let romfs = patch_nca.open_patched_romfs_section(patch_idx, &mut base_nca, base_idx)?;
@@ -171,6 +179,7 @@ fn extract_patched_romfs<P: FnMut(ProgressEvent)>(
                     base_idx,
                     relocation.clone(),
                     subsection.clone(),
+                    comp_table.clone(),
                 )
             },
             cancelled,
