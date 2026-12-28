@@ -1,0 +1,850 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use nxtract_core::config::{config_path, load_config};
+use nxtract_core::extractor::{
+    APP_NAME, APP_VERSION, Extractor, InputBatchKind, ProgressEvent, RealRunner, ResumeStatus,
+    check_resumable, classify_inputs, detect_nstool, detect_prod_keys, expand_user_path,
+    is_nup_path, max_key_generation_in_keys,
+};
+use nxtract_core::nup::{NupContainer, extract_nups};
+use sha2::{Digest, Sha256};
+
+const HASH_BUF_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Help,
+    Version,
+    Detect {
+        nstool: Option<PathBuf>,
+        keys: Option<PathBuf>,
+    },
+    Inspect {
+        inputs: Vec<PathBuf>,
+        nstool: Option<PathBuf>,
+        keys: Option<PathBuf>,
+        tree: bool,
+    },
+    Status {
+        output: PathBuf,
+        inputs: Vec<PathBuf>,
+    },
+    Extract {
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        nstool: Option<PathBuf>,
+        keys: Option<PathBuf>,
+        verify: bool,
+        quiet: bool,
+    },
+    Verify {
+        dir_a: PathBuf,
+        dir_b: PathBuf,
+        ignore_meta: bool,
+    },
+}
+
+fn print_help() {
+    println!(
+        "{APP_NAME} CLI {APP_VERSION}
+Headless extraction and differential testing tool for {APP_NAME}.
+
+USAGE:
+    nxtract-cli <COMMAND> [OPTIONS]
+
+COMMANDS:
+    extract <INPUT>... -o <OUTPUT>
+        Extract .nsp, .nsz, .xci, .xcz, or .nup files.
+        Options:
+          -o, --output <DIR>    Output directory (must be new, empty, or resumable)
+          --nstool <PATH>       Override path to nstool executable
+          --keys <PATH>         Override path to prod.keys
+          --no-verify           Skip SHA-256 verification for .nup extraction
+          -q, --quiet           Suppress progress updates (still prints errors)
+
+    inspect <INPUT>...
+        Show metadata for .nup (pure Rust) or Switch package files.
+        Options:
+          --tree                Print filesystem tree via nstool for NSP/NSZ/XCI/XCZ
+          --nstool <PATH>       Override path to nstool executable
+          --keys <PATH>         Override path to prod.keys
+
+    detect
+        Show detected config.json, nstool, prod.keys, and max key generation.
+        (Never prints secret key values.)
+        Options:
+          --nstool <PATH>       Check a specific nstool executable
+          --keys <PATH>         Check a specific prod.keys file
+
+    status <OUTPUT> <INPUT>...
+        Check checkpoint resume status for an output folder and input list.
+
+    verify <DIR_A> <DIR_B>
+        Compare two extracted directory trees (relative paths, sizes, SHA-256).
+        Useful for differential testing pure-Rust extraction against nstool.
+        Options:
+          --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
+
+    help, -h, --help          Print this help message
+    version, -V, --version    Print version information"
+    );
+}
+
+fn parse_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(CliCommand::Help);
+    };
+
+    match first {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help),
+        "-V" | "--version" | "version" => Ok(CliCommand::Version),
+        "detect" => parse_detect(&args[1..]),
+        "inspect" => parse_inspect(&args[1..]),
+        "status" => parse_status(&args[1..]),
+        "extract" => parse_extract(&args[1..]),
+        "verify" => parse_verify(&args[1..]),
+        other => Err(format!(
+            "Unknown command: {other}\nRun `nxtract-cli --help` for usage."
+        )),
+    }
+}
+
+fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Option {flag} requires a value."))
+}
+
+fn parse_detect(args: &[String]) -> Result<CliCommand, String> {
+    let mut nstool = None;
+    let mut keys = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
+            "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            other => return Err(format!("Unexpected argument for detect: {other}")),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Detect { nstool, keys })
+}
+
+fn parse_inspect(args: &[String]) -> Result<CliCommand, String> {
+    let mut inputs = Vec::new();
+    let mut nstool = None;
+    let mut keys = None;
+    let mut tree = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
+            "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
+            "--tree" => tree = true,
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--" => {
+                for rem in &args[i + 1..] {
+                    inputs.push(expand_user_path(rem));
+                }
+                break;
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown option for inspect: {s}"));
+            }
+            path => inputs.push(expand_user_path(path)),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        return Err("inspect requires at least one input file.".to_string());
+    }
+    Ok(CliCommand::Inspect {
+        inputs,
+        nstool,
+        keys,
+        tree,
+    })
+}
+
+fn parse_status(args: &[String]) -> Result<CliCommand, String> {
+    let mut positional = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            _ => positional.push(expand_user_path(a)),
+        }
+    }
+    if positional.len() < 2 {
+        return Err("status requires <OUTPUT> and at least one <INPUT>.".to_string());
+    }
+    let output = positional.remove(0);
+    Ok(CliCommand::Status {
+        output,
+        inputs: positional,
+    })
+}
+
+fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut nstool = None;
+    let mut keys = None;
+    let mut verify = true;
+    let mut quiet = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                output = Some(expand_user_path(take_value(args, &mut i, "--output")?));
+            }
+            "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
+            "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
+            "--no-verify" => verify = false,
+            "-q" | "--quiet" => quiet = true,
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--" => {
+                for rem in &args[i + 1..] {
+                    inputs.push(expand_user_path(rem));
+                }
+                break;
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown option for extract: {s}"));
+            }
+            path => inputs.push(expand_user_path(path)),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        return Err("extract requires at least one input file.".to_string());
+    }
+    let output = output.ok_or_else(|| "extract requires -o/--output <DIR>.".to_string())?;
+    Ok(CliCommand::Extract {
+        inputs,
+        output,
+        nstool,
+        keys,
+        verify,
+        quiet,
+    })
+}
+
+fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
+    let mut positional = Vec::new();
+    let mut ignore_meta = false;
+    for a in args {
+        match a.as_str() {
+            "--ignore-meta" => ignore_meta = true,
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            s if s.starts_with('-') => return Err(format!("Unknown option for verify: {s}")),
+            path => positional.push(expand_user_path(path)),
+        }
+    }
+    if positional.len() != 2 {
+        return Err("verify requires exactly two directories: <DIR_A> <DIR_B>.".to_string());
+    }
+    let dir_b = positional.pop().unwrap();
+    let dir_a = positional.pop().unwrap();
+    Ok(CliCommand::Verify {
+        dir_a,
+        dir_b,
+        ignore_meta,
+    })
+}
+
+fn resolve_tools(
+    nstool_override: Option<&Path>,
+    keys_override: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let cfg = load_config();
+
+    let tool = nstool_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            cfg.nstool_path
+                .as_deref()
+                .map(expand_user_path)
+                .filter(|p| p.is_file())
+        })
+        .or_else(detect_nstool);
+
+    let keys = keys_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            cfg.keys_path
+                .as_deref()
+                .map(expand_user_path)
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| detect_prod_keys(tool.as_deref()));
+
+    (tool, keys)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut val = bytes as f64;
+    let mut unit = 0usize;
+    while val >= 1024.0 && unit + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.2} {}", UNITS[unit])
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn cmd_detect(nstool_override: Option<&Path>, keys_override: Option<&Path>) -> Result<(), String> {
+    let cfg_path = config_path();
+    let (tool, keys) = resolve_tools(nstool_override, keys_override);
+
+    println!(
+        "config.json: {}",
+        cfg_path
+            .as_ref()
+            .map(|p| {
+                if p.is_file() {
+                    format!("{}", p.display())
+                } else {
+                    format!("{} (not created)", p.display())
+                }
+            })
+            .unwrap_or_else(|| "(unavailable)".to_string())
+    );
+    println!(
+        "nstool:      {}",
+        tool.as_ref()
+            .map(|p| {
+                if p.is_file() {
+                    p.display().to_string()
+                } else {
+                    format!("{} (not found)", p.display())
+                }
+            })
+            .unwrap_or_else(|| "(not found)".to_string())
+    );
+    match keys {
+        Some(ref p) if p.is_file() => {
+            let kg = max_key_generation_in_keys(p)
+                .map(|g| {
+                    format!(
+                        "max Key Generation {g} (master_key_{:02x})",
+                        g.saturating_sub(1)
+                    )
+                })
+                .unwrap_or_else(|| "key generation unknown".to_string());
+            println!("prod.keys:   {} ({kg})", p.display());
+        }
+        Some(ref p) => println!("prod.keys:   {} (not found)", p.display()),
+        None => println!("prod.keys:   (not found)"),
+    }
+    Ok(())
+}
+
+fn cmd_inspect(
+    inputs: &[PathBuf],
+    nstool_override: Option<&Path>,
+    keys_override: Option<&Path>,
+    tree: bool,
+) -> Result<(), String> {
+    let (tool, keys) = if tree {
+        resolve_tools(nstool_override, keys_override)
+    } else {
+        (None, None)
+    };
+
+    for (idx, path) in inputs.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        if !path.is_file() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        let size = fs::metadata(path)
+            .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?
+            .len();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "(none)".to_string());
+
+        println!("File: {}", path.display());
+        println!("Type: {ext} ({})", format_bytes(size));
+
+        if is_nup_path(path) {
+            let container = NupContainer::open(path)?;
+            println!("UUID: {}", hex_lower(container.uuid()));
+            println!("Packages: {}", container.packages().len());
+            for (pi, pkg) in container.packages().iter().enumerate() {
+                let mut flags = Vec::new();
+                if pkg.launch_program() {
+                    flags.push("launch");
+                }
+                if pkg.standalone_update() {
+                    flags.push("standalone-update");
+                }
+                let flag_str = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(", "))
+                };
+                println!(
+                    "  [{pi}] {} {:016X} v{}{flag_str}",
+                    pkg.kind.label(),
+                    pkg.title_id,
+                    pkg.version
+                );
+                if let Some(ref name) = pkg.metadata.title_name {
+                    println!("      Name: {name}");
+                }
+                if let Some(ref dv) = pkg.metadata.display_version {
+                    println!("      Display version: {dv}");
+                }
+                if let Some(ref publisher) = pkg.metadata.publisher {
+                    println!("      Publisher: {publisher}");
+                }
+                println!(
+                    "      ExeFS: {}, RomFS: {}",
+                    if pkg.exefs_dir.is_some() { "yes" } else { "no" },
+                    if pkg.romfs_dir.is_some() { "yes" } else { "no" }
+                );
+            }
+            continue;
+        }
+
+        if tree {
+            let nstool = tool
+                .as_deref()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "nstool not found; pass --nstool <PATH>.".to_string())?;
+            let keys_path = keys
+                .as_deref()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "prod.keys not found; pass --keys <PATH>.".to_string())?;
+            let output = Command::new(nstool)
+                .arg("-k")
+                .arg(keys_path)
+                .arg("--fstree")
+                .arg(path)
+                .output()
+                .map_err(|e| format!("Failed to run nstool: {e}"))?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            print!("{stdout}");
+            if !stderr.is_empty() {
+                eprint!("{stderr}");
+            }
+            if !output.status.success() {
+                return Err(format!(
+                    "nstool exited with status {:?} on {}",
+                    output.status.code(),
+                    path.display()
+                ));
+            }
+        } else {
+            println!("  (Pass --tree with nstool and prod.keys to list inner files.)");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_status(output: &Path, inputs: &[PathBuf]) -> Result<(), String> {
+    let status = check_resumable(output, inputs);
+    let label = match status {
+        ResumeStatus::None => "none",
+        ResumeStatus::Resumable => "resumable",
+        ResumeStatus::DifferentInputs => "different_inputs",
+    };
+    println!("{label}");
+    Ok(())
+}
+
+fn make_progress_printer(quiet: bool) -> impl FnMut(ProgressEvent) {
+    let mut last_stage = String::new();
+    let mut last_pct: Option<i64> = None;
+    move |event: ProgressEvent| {
+        if quiet {
+            return;
+        }
+        let pct_bucket = event.percentage().map(|p| (p * 10.0) as i64);
+        if event.stage == last_stage && pct_bucket == last_pct {
+            return;
+        }
+        // Only emit every whole percent or stage change to avoid flooding logs.
+        let stage_changed = event.stage != last_stage;
+        let whole_changed = match (pct_bucket, last_pct) {
+            (Some(a), Some(b)) => a / 10 != b / 10,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !stage_changed && !whole_changed {
+            return;
+        }
+        last_stage.clone_from(&event.stage);
+        last_pct = pct_bucket;
+        if let (Some(total), Some(pct)) = (event.total, event.percentage()) {
+            eprintln!(
+                "[{pct:5.1}%] {} ({}/{})",
+                event.stage, event.completed, total
+            );
+        } else {
+            eprintln!("[ ... ] {}", event.stage);
+        }
+    }
+}
+
+fn cmd_extract(
+    inputs: &[PathBuf],
+    output: &Path,
+    nstool_override: Option<&Path>,
+    keys_override: Option<&Path>,
+    verify: bool,
+    quiet: bool,
+) -> Result<(), String> {
+    let batch_kind = classify_inputs(inputs);
+    match batch_kind {
+        InputBatchKind::Empty => {
+            return Err("Choose at least one .nsp, .nsz, .xci, .xcz, or .nup file.".to_string());
+        }
+        InputBatchKind::Mixed => {
+            return Err(
+                "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run."
+                    .to_string(),
+            );
+        }
+        InputBatchKind::Unsupported => {
+            return Err("All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.".to_string());
+        }
+        InputBatchKind::NupOnly | InputBatchKind::SwitchPackages => {}
+    }
+
+    let started = Instant::now();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut log = |line: String| {
+        if !quiet {
+            eprintln!("{line}");
+        }
+    };
+    let mut progress = make_progress_printer(quiet);
+
+    if batch_kind == InputBatchKind::NupOnly {
+        extract_nups(inputs, output, verify, &cancelled, &mut log, &mut progress)?;
+    } else {
+        let (tool, keys) = resolve_tools(nstool_override, keys_override);
+        let tool_path = tool
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "nstool not found. Install it or pass --nstool <PATH>.".to_string())?;
+        let keys_path = keys
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "prod.keys not found. Pass --keys <PATH>.".to_string())?;
+        let mut extractor = Extractor::new(
+            tool_path,
+            keys_path,
+            output.to_path_buf(),
+            cancelled,
+            RealRunner,
+            log,
+            progress,
+        );
+        extractor.extract(inputs)?;
+    }
+
+    println!(
+        "Extracted to {} in {:.2}s",
+        output.display(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn should_ignore_meta(rel: &Path) -> bool {
+    let mut components = rel.components();
+    let Some(first) = components.next() else {
+        return false;
+    };
+    let name = first.as_os_str().to_string_lossy();
+    name == ".nxtract-state.json" || name == "extraction.json" || name.starts_with("_nsp_work_")
+}
+
+fn collect_tree(root: &Path, ignore_meta: bool) -> Result<BTreeMap<PathBuf, u64>, String> {
+    if !root.is_dir() {
+        return Err(format!("Directory not found: {}", root.display()));
+    }
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed to read entry: {e}"))?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("Failed to compute relative path: {e}"))?
+                .to_path_buf();
+            if ignore_meta && should_ignore_meta(&rel) {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let len = fs::metadata(&path)
+                    .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?
+                    .len();
+                out.insert(rel, len);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_SIZE];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool) -> Result<(), String> {
+    let tree_a = collect_tree(dir_a, ignore_meta)?;
+    let tree_b = collect_tree(dir_b, ignore_meta)?;
+
+    let mut mismatches = 0usize;
+    let mut matched_files = 0usize;
+    let mut total_bytes = 0u64;
+
+    for (rel, &size_a) in &tree_a {
+        match tree_b.get(rel) {
+            None => {
+                eprintln!("MISSING in B: {}", rel.display());
+                mismatches += 1;
+            }
+            Some(&size_b) if size_a != size_b => {
+                eprintln!("SIZE MISMATCH: {} (A={size_a}, B={size_b})", rel.display());
+                mismatches += 1;
+            }
+            Some(_) => {
+                let hash_a = sha256_file(&dir_a.join(rel))?;
+                let hash_b = sha256_file(&dir_b.join(rel))?;
+                if hash_a != hash_b {
+                    eprintln!("HASH MISMATCH: {}", rel.display());
+                    mismatches += 1;
+                } else {
+                    matched_files += 1;
+                    total_bytes = total_bytes.saturating_add(size_a);
+                }
+            }
+        }
+    }
+
+    for rel in tree_b.keys() {
+        if !tree_a.contains_key(rel) {
+            eprintln!("MISSING in A: {}", rel.display());
+            mismatches += 1;
+        }
+    }
+
+    if mismatches > 0 {
+        return Err(format!(
+            "Verification failed: {mismatches} mismatch(es), {matched_files} file(s) matched."
+        ));
+    }
+    println!(
+        "OK: {matched_files} file(s) matched ({}).",
+        format_bytes(total_bytes)
+    );
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match parse_args(args)? {
+        CliCommand::Help => {
+            print_help();
+            Ok(())
+        }
+        CliCommand::Version => {
+            println!("{APP_NAME} CLI {APP_VERSION}");
+            Ok(())
+        }
+        CliCommand::Detect { nstool, keys } => cmd_detect(nstool.as_deref(), keys.as_deref()),
+        CliCommand::Inspect {
+            inputs,
+            nstool,
+            keys,
+            tree,
+        } => cmd_inspect(&inputs, nstool.as_deref(), keys.as_deref(), tree),
+        CliCommand::Status { output, inputs } => cmd_status(&output, &inputs),
+        CliCommand::Extract {
+            inputs,
+            output,
+            nstool,
+            keys,
+            verify,
+            quiet,
+        } => cmd_extract(
+            &inputs,
+            &output,
+            nstool.as_deref(),
+            keys.as_deref(),
+            verify,
+            quiet,
+        ),
+        CliCommand::Verify {
+            dir_a,
+            dir_b,
+            ignore_meta,
+        } => cmd_verify(&dir_a, &dir_b, ignore_meta),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_extract_flags() {
+        let cmd = parse_args(&s(&[
+            "extract",
+            "base.nsp",
+            "update.nsz",
+            "-o",
+            "out_dir",
+            "--nstool",
+            "/bin/nstool",
+            "--keys",
+            "/tmp/prod.keys",
+            "--no-verify",
+            "-q",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Extract {
+                inputs: vec![PathBuf::from("base.nsp"), PathBuf::from("update.nsz")],
+                output: PathBuf::from("out_dir"),
+                nstool: Some(PathBuf::from("/bin/nstool")),
+                keys: Some(PathBuf::from("/tmp/prod.keys")),
+                verify: false,
+                quiet: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_extract_missing_required() {
+        assert!(parse_args(&s(&["extract"])).is_err());
+        assert!(parse_args(&s(&["extract", "base.nsp"])).is_err());
+        assert!(parse_args(&s(&["extract", "-o", "out"])).is_err());
+    }
+
+    #[test]
+    fn test_parse_inspect_status_verify_detect() {
+        assert_eq!(
+            parse_args(&s(&["inspect", "--tree", "a.xci"])).unwrap(),
+            CliCommand::Inspect {
+                inputs: vec![PathBuf::from("a.xci")],
+                nstool: None,
+                keys: None,
+                tree: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["status", "out", "a.nsp", "b.nsp"])).unwrap(),
+            CliCommand::Status {
+                output: PathBuf::from("out"),
+                inputs: vec![PathBuf::from("a.nsp"), PathBuf::from("b.nsp")],
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["verify", "--ignore-meta", "a", "b"])).unwrap(),
+            CliCommand::Verify {
+                dir_a: PathBuf::from("a"),
+                dir_b: PathBuf::from("b"),
+                ignore_meta: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["detect"])).unwrap(),
+            CliCommand::Detect {
+                nstool: None,
+                keys: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_verify_matching_and_mismatching_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(a.join("romfs")).unwrap();
+        fs::create_dir_all(b.join("romfs")).unwrap();
+        fs::write(a.join("romfs/data.bin"), b"hello").unwrap();
+        fs::write(b.join("romfs/data.bin"), b"hello").unwrap();
+        fs::write(a.join("extraction.json"), b"[]").unwrap();
+
+        assert!(cmd_verify(&a, &b, true).is_ok());
+        assert!(cmd_verify(&a, &b, false).is_err());
+
+        fs::write(b.join("romfs/data.bin"), b"world").unwrap();
+        let err = cmd_verify(&a, &b, true).unwrap_err();
+        assert!(err.contains("1 mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.00 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
+    }
+}

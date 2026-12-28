@@ -66,6 +66,19 @@ cargo build --release
 
 The binary is built at `target/release/nxtract` (`target/release/nxtract.exe` on Windows).
 
+### CLI (for headless extraction & testing)
+
+A lightweight CLI crate (`nxtract-cli`, no GPUI dependency) is included for testing extractions and comparing output trees:
+
+```bash
+cargo run -p nxtract-cli -- detect
+cargo run -p nxtract-cli -- inspect game.nup
+cargo run -p nxtract-cli -- extract base.nsp update.nsz -o ./out --nstool /path/to/nstool --keys /path/to/prod.keys
+cargo run -p nxtract-cli -- verify ./out-nstool ./out-native --ignore-meta
+```
+
+See [docs/plans/pure-rust-extraction.md](docs/plans/pure-rust-extraction.md) for the roadmap to remove the `nstool` dependency and expand format support.
+
 ## Credits & License
 
 Licensed under the [MIT License](LICENSE).

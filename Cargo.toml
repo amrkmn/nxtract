@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/nxtract-core"]
+members = [".", "crates/nxtract-core", "crates/nxtract-cli"]
 resolver = "2"
 
 [workspace.package]
