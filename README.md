@@ -16,11 +16,52 @@ No external `nstool` binary is required. For Switch packages (`.nsp`, `.nsz`, `.
 
 ## Usage
 
+NXtract is a single desktop-first executable that includes both the GUI and a headless CLI:
+
+- **Desktop GUI:** Run `nxtract` with no arguments (or `nxtract gui`), or launch it from your desktop / file manager.
+- **CLI:** Pass a command such as `extract`, `inspect`, `detect`, `status`, or `verify` to run headless without opening a window.
+
+### Desktop GUI
+
 1. Check the **Keys** bar. The app detects `prod.keys` automatically, or you can set it in **Change tools**.
 2. Add your `.nsp`, `.nsz`, `.xci`, `.xcz`, or `.nup` files with **Add files**, **Paste paths**, or drag-and-drop. You can mix `.nsp`, `.nsz`, `.xci`, and `.xcz` base games, updates, and DLC together. The newest update is merged automatically via BKTR, and DLC stays separate.
 3. Hover any file row to see its full path.
 4. Pick a new or empty **Output folder** and click **Extract**.
 5. When done, click **Open folder** to view the files or **Copy log** to copy the log.
+
+### CLI
+
+The same `nxtract` binary supports headless extraction, container/asset inspection, checkpoint status checks, and directory verification without starting GPUI or requiring a display server:
+
+```bash
+nxtract --help
+nxtract --version
+nxtract gui
+nxtract detect
+nxtract inspect --keys /path/to/prod.keys game.xci
+nxtract status ./out base.nsp update.nsz
+nxtract extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
+nxtract extract --partition logo -o ./logo game.xci
+nxtract verify ./dir-a ./dir-b --ignore-meta
+```
+
+#### Using the CLI with the Linux AppImage
+
+The AppImage includes the CLI, so you can run commands directly on the file:
+
+```bash
+./nxtract-linux-x86_64.AppImage extract base.nsp -o ./out
+```
+
+To type `nxtract` from any terminal, link the AppImage into `~/.local/bin/nxtract` (make sure `~/.local/bin` is in your `$PATH`):
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf /path/to/nxtract-linux-x86_64.AppImage ~/.local/bin/nxtract
+```
+
+- **AppImage managers:** Most managers create the desktop shortcut automatically, but keep the `.appimage` filename for GUI apps (`Terminal=false`). Point the symlink above to wherever your manager stores the AppImage.
+- **CLI-heavy / headless use:** Prefer the `.tar.gz` binary to avoid AppImage FUSE requirements and startup overhead.
 
 ### Resuming interrupted runs
 
@@ -59,22 +100,18 @@ Notes:
 Install Rust via `rustup`. On Linux, install the Vulkan, Wayland/X11, `xkbcommon`, and Fontconfig dev packages.
 
 ```bash
-cargo test --workspace --lib
+cargo test --workspace
 cargo build --release
 ```
 
-The binary is built at `target/release/nxtract` (`target/release/nxtract.exe` on Windows).
+This produces the combined GUI + CLI executable at `target/release/nxtract` (`target/release/nxtract.exe` on Windows).
 
-### CLI (`nxtract-cli`)
-
-A lightweight pure-Rust CLI crate (`nxtract-cli`, no GPUI dependency) supports headless extraction, container/asset inspection, and directory verification:
+You can also run CLI commands directly through Cargo:
 
 ```bash
-cargo run -p nxtract-cli -- detect
-cargo run -p nxtract-cli -- inspect --keys /path/to/prod.keys game.xci
-cargo run -p nxtract-cli -- extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
-cargo run -p nxtract-cli -- extract --partition logo -o ./logo game.xci
-cargo run -p nxtract-cli -- verify ./dir-a ./dir-b --ignore-meta
+cargo run -- detect
+cargo run -- inspect --keys /path/to/prod.keys game.xci
+cargo run -- extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
 ```
 
 ## Credits & License

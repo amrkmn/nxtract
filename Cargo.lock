@@ -4548,19 +4548,12 @@ version = "0.0.6"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
- "nxtract-core",
- "serde_json",
- "winresource",
-]
-
-[[package]]
-name = "nxtract-cli"
-version = "0.0.6"
-dependencies = [
  "indicatif",
  "nxtract-core",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "winresource",
 ]
 
 [[package]]

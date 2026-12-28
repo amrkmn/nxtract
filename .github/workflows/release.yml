@@ -77,7 +77,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run unit tests
-        run: cargo test --workspace --lib --release
+        run: cargo test --workspace --release
 
       - name: Build release binary
         run: cargo build --release

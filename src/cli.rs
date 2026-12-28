@@ -70,13 +70,18 @@ enum CliCommand {
 
 fn print_help() {
     println!(
-        "{APP_NAME} CLI {APP_VERSION}
-Headless extraction and inspection tool for Nintendo Switch packages.
+        "{APP_NAME} {APP_VERSION}
+Desktop app and headless CLI for Nintendo Switch packages.
 
 USAGE:
-    nxtract-cli <COMMAND> [OPTIONS]
+    nxtract                       Launch the desktop GUI
+    nxtract gui                   Launch the desktop GUI
+    nxtract <COMMAND> [OPTIONS]   Run a headless CLI command
 
 COMMANDS:
+    gui
+        Launch the desktop GUI.
+
     extract <INPUT>... -o <OUTPUT>
         Extract supported Switch package files.
         Options:
@@ -124,7 +129,7 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "extract" => parse_extract(&args[1..]),
         "verify" => parse_verify(&args[1..]),
         other => Err(format!(
-            "Unknown command: {other}\nRun `nxtract-cli --help` for usage."
+            "Unknown command: {other}\nRun `nxtract --help` for usage."
         )),
     }
 }
@@ -1161,14 +1166,14 @@ fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool) -> Result<(), Strin
     Ok(())
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn execute(args: &[String]) -> Result<(), String> {
     match parse_args(args)? {
         CliCommand::Help => {
             print_help();
             Ok(())
         }
         CliCommand::Version => {
-            println!("{APP_NAME} CLI {APP_VERSION}");
+            println!("{APP_NAME} {APP_VERSION}");
             Ok(())
         }
         CliCommand::Detect { keys } => cmd_detect(keys.as_deref()),
@@ -1197,9 +1202,8 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+pub(crate) fn run(args: &[String]) -> ExitCode {
+    match execute(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(io::stderr(), "Error: {err}");
@@ -1297,6 +1301,27 @@ mod tests {
         fs::write(b.join("romfs/data.bin"), b"world").unwrap();
         let err = cmd_verify(&a, &b, true).unwrap_err();
         assert!(err.contains("1 mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn test_parse_help_version_and_unknown() {
+        for flag in ["-h", "--help", "help"] {
+            assert_eq!(parse_args(&s(&[flag])).unwrap(), CliCommand::Help);
+        }
+        for flag in ["-V", "--version", "version"] {
+            assert_eq!(parse_args(&s(&[flag])).unwrap(), CliCommand::Version);
+        }
+
+        let err = parse_args(&s(&["not-a-command"])).unwrap_err();
+        assert!(err.contains("Unknown command: not-a-command"));
+        assert!(err.contains("nxtract --help"));
+    }
+
+    #[test]
+    fn test_run_exit_codes() {
+        assert_eq!(run(&s(&["--help"])), ExitCode::SUCCESS);
+        assert_eq!(run(&s(&["--version"])), ExitCode::SUCCESS);
+        assert_eq!(run(&s(&["unknown-subcommand"])), ExitCode::FAILURE);
     }
 
     #[test]
