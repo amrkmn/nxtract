@@ -14,6 +14,11 @@ use nxtract_core::extractor::{
     is_nup_path, max_key_generation_in_keys,
 };
 use nxtract_core::nup::{NupContainer, extract_nups};
+use nxtract_core::switch::{
+    FormatKind, detect_format,
+    pfs::{Hfs0, Pfs0},
+    xci::Xci,
+};
 use sha2::{Digest, Sha256};
 
 const HASH_BUF_SIZE: usize = 256 * 1024;
@@ -31,6 +36,7 @@ enum CliCommand {
         nstool: Option<PathBuf>,
         keys: Option<PathBuf>,
         tree: bool,
+        native: bool,
     },
     Status {
         output: PathBuf,
@@ -72,6 +78,7 @@ COMMANDS:
     inspect <INPUT>...
         Show metadata for .nup (pure Rust) or Switch package files.
         Options:
+          --native              Inspect container tree natively in pure Rust (PFS0/HFS0/XCI)
           --tree                Print filesystem tree via nstool for NSP/NSZ/XCI/XCZ
           --nstool <PATH>       Override path to nstool executable
           --keys <PATH>         Override path to prod.keys
@@ -144,12 +151,14 @@ fn parse_inspect(args: &[String]) -> Result<CliCommand, String> {
     let mut nstool = None;
     let mut keys = None;
     let mut tree = false;
+    let mut native = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--nstool" => nstool = Some(expand_user_path(take_value(args, &mut i, "--nstool")?)),
             "--keys" => keys = Some(expand_user_path(take_value(args, &mut i, "--keys")?)),
             "--tree" => tree = true,
+            "--native" => native = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--" => {
                 for rem in &args[i + 1..] {
@@ -172,6 +181,7 @@ fn parse_inspect(args: &[String]) -> Result<CliCommand, String> {
         nstool,
         keys,
         tree,
+        native,
     })
 }
 
@@ -362,13 +372,85 @@ fn cmd_detect(nstool_override: Option<&Path>, keys_override: Option<&Path>) -> R
     Ok(())
 }
 
+fn inspect_native_container(path: &Path) -> Result<(), String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let kind = detect_format(&mut file)
+        .map_err(|e| format!("Failed to detect format of {}: {e}", path.display()))?;
+
+    match kind {
+        FormatKind::Pfs0 => {
+            let pfs = Pfs0::open(file)?;
+            println!("[PartitionFs]");
+            println!("  Type:        PFS0");
+            println!("  FileNum:     {}", pfs.entries().len());
+            println!("[PartitionFs/Tree]");
+            println!(" Root:/");
+            for entry in pfs.entries() {
+                println!("  {}", entry.name);
+            }
+            Ok(())
+        }
+        FormatKind::Hfs0 => {
+            let hfs = Hfs0::open(file)?;
+            println!("[PartitionFs]");
+            println!("  Type:        HFS0");
+            println!("  FileNum:     {}", hfs.entries().len());
+            println!("[PartitionFs/Tree]");
+            println!(" Root:/");
+            for entry in hfs.entries() {
+                println!("  {}", entry.name);
+            }
+            Ok(())
+        }
+        FormatKind::Xci => {
+            let mut xci = Xci::open(file)?;
+            let header = xci.header().clone();
+            let part_names: Vec<String> =
+                xci.root_entries().iter().map(|e| e.name.clone()).collect();
+            let mut partitions = Vec::with_capacity(part_names.len());
+            let mut total_files = 0usize;
+            for name in &part_names {
+                let part = xci.partition(name)?;
+                let names: Vec<String> = part.entries().iter().map(|e| e.name.clone()).collect();
+                total_files += names.len();
+                partitions.push((name.clone(), names));
+            }
+
+            println!("[GameCard/Header]");
+            println!("  CardHeaderVersion:      {}", header.card_header_version);
+            println!("  PackageId:              0x{:016x}", header.package_id);
+            println!("  Flags:                  0x{:02x}", header.flags);
+            println!("[PartitionFs]");
+            println!("  Type:      Nested HFS0");
+            println!("  DirNum:    {}", partitions.len());
+            println!("  FileNum:   {total_files}");
+            println!("[PartitionFs/Tree]");
+            println!(" gamecard:/");
+            for (part_name, files) in partitions {
+                println!("  {part_name}/");
+                for name in files {
+                    println!("   {name}");
+                }
+            }
+            Ok(())
+        }
+        FormatKind::Nup => Err("Use standard inspect for .nup files.".to_string()),
+        FormatKind::Unknown => Err(format!(
+            "Unsupported or unrecognized Switch container format: {}",
+            path.display()
+        )),
+    }
+}
+
 fn cmd_inspect(
     inputs: &[PathBuf],
     nstool_override: Option<&Path>,
     keys_override: Option<&Path>,
     tree: bool,
+    native: bool,
 ) -> Result<(), String> {
-    let (tool, keys) = if tree {
+    let (tool, keys) = if tree && !native {
         resolve_tools(nstool_override, keys_override)
     } else {
         (None, None)
@@ -434,7 +516,9 @@ fn cmd_inspect(
             continue;
         }
 
-        if tree {
+        if native {
+            inspect_native_container(path)?;
+        } else if tree {
             let nstool = tool
                 .as_deref()
                 .filter(|p| p.is_file())
@@ -464,7 +548,9 @@ fn cmd_inspect(
                 ));
             }
         } else {
-            println!("  (Pass --tree with nstool and prod.keys to list inner files.)");
+            println!(
+                "  (Pass --native for pure-Rust tree listing, or --tree with nstool and prod.keys.)"
+            );
         }
     }
     Ok(())
@@ -707,7 +793,8 @@ fn run(args: &[String]) -> Result<(), String> {
             nstool,
             keys,
             tree,
-        } => cmd_inspect(&inputs, nstool.as_deref(), keys.as_deref(), tree),
+            native,
+        } => cmd_inspect(&inputs, nstool.as_deref(), keys.as_deref(), tree, native),
         CliCommand::Status { output, inputs } => cmd_status(&output, &inputs),
         CliCommand::Extract {
             inputs,
@@ -796,6 +883,17 @@ mod tests {
                 nstool: None,
                 keys: None,
                 tree: true,
+                native: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["inspect", "--native", "a.nsp"])).unwrap(),
+            CliCommand::Inspect {
+                inputs: vec![PathBuf::from("a.nsp")],
+                nstool: None,
+                keys: None,
+                tree: false,
+                native: true,
             }
         );
         assert_eq!(
