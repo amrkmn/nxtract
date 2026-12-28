@@ -12,7 +12,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const STATE_FILE_NAME: &str = ".nxtract-state.json";
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
+
+/// Backend engine used for extracting Switch packages (`.nsp`, `.nsz`, `.xci`, `.xcz`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExtractBackend {
+    /// Pure-Rust streaming extraction (default).
+    #[default]
+    Native,
+    /// Legacy external `nstool` subprocess backend (kept during soak testing).
+    Nstool,
+}
 const FINGERPRINT_SAMPLE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,7 +126,7 @@ fn is_safe_work_dir_name(name: &str) -> bool {
     )
 }
 
-fn resolve_safe_work_dir(output: &Path, work_dir_name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_safe_work_dir(output: &Path, work_dir_name: &str) -> Option<PathBuf> {
     if !is_safe_work_dir_name(work_dir_name) {
         return None;
     }
@@ -133,17 +143,19 @@ fn resolve_safe_work_dir(output: &Path, work_dir_name: &str) -> Option<PathBuf> 
     Some(candidate)
 }
 
-fn load_state(output: &Path) -> Option<ExtractionState> {
+pub(crate) fn load_state(output: &Path) -> Option<ExtractionState> {
     let raw = fs::read_to_string(output.join(STATE_FILE_NAME)).ok()?;
     let state: ExtractionState = serde_json::from_str(&raw).ok()?;
     if state.version != STATE_VERSION {
         return None;
     }
-    resolve_safe_work_dir(output, &state.work_dir)?;
+    if !state.work_dir.is_empty() {
+        resolve_safe_work_dir(output, &state.work_dir)?;
+    }
     Some(state)
 }
 
-fn save_state(output: &Path, state: &ExtractionState) -> Result<(), String> {
+pub(crate) fn save_state(output: &Path, state: &ExtractionState) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize extraction checkpoint: {e}"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(output)
@@ -907,12 +919,37 @@ pub struct Extractor<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> {
     pub tool: PathBuf,
     pub keys: PathBuf,
     pub output: PathBuf,
+    pub backend: ExtractBackend,
     pub tickets: Vec<PathBuf>,
     pub work: Option<PathBuf>,
     pub cancelled: Arc<AtomicBool>,
     pub runner: R,
     log: L,
     progress: P,
+}
+
+impl<L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<RealRunner, L, P> {
+    /// Construct an extractor using the pure-Rust native backend (no `nstool` required).
+    pub fn new_native(
+        keys: PathBuf,
+        output: PathBuf,
+        cancelled: Arc<AtomicBool>,
+        log: L,
+        progress: P,
+    ) -> Self {
+        Self {
+            tool: PathBuf::new(),
+            keys,
+            output,
+            backend: ExtractBackend::Native,
+            tickets: Vec::new(),
+            work: None,
+            cancelled,
+            runner: RealRunner,
+            log,
+            progress,
+        }
+    }
 }
 
 impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P> {
@@ -929,6 +966,7 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             tool,
             keys,
             output,
+            backend: ExtractBackend::Nstool,
             tickets: Vec::new(),
             work: None,
             cancelled,
@@ -936,6 +974,11 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
             log,
             progress,
         }
+    }
+
+    pub fn with_backend(mut self, backend: ExtractBackend) -> Self {
+        self.backend = backend;
+        self
     }
 
     fn check_cancelled(&self) -> Result<(), String> {
@@ -1089,7 +1132,18 @@ impl<R: ToolRunner, L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<R, L, P
                     &mut self.progress,
                 );
             }
-            InputBatchKind::SwitchPackages => {}
+            InputBatchKind::SwitchPackages => {
+                if self.backend == ExtractBackend::Native {
+                    return crate::switch::extract::extract_switch_packages_native(
+                        inputs,
+                        &self.keys,
+                        &self.output,
+                        self.cancelled.clone(),
+                        &mut self.log,
+                        &mut self.progress,
+                    );
+                }
+            }
         }
         for path in std::iter::once(&self.tool)
             .chain(std::iter::once(&self.keys))

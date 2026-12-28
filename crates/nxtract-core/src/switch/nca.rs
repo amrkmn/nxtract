@@ -1056,6 +1056,184 @@ impl<R: Read + Seek> Nca<R> {
     pub fn into_inner(self) -> R {
         self.reader
     }
+
+    /// Consume `self` and return an owned decrypted reader over section `idx`.
+    pub fn into_section_raw(self, idx: usize) -> Result<NcaSectionReader<R>, String> {
+        let sec = self
+            .header
+            .section_entries
+            .get(idx)
+            .copied()
+            .filter(|s| s.is_present())
+            .ok_or_else(|| format!("NCA section {idx} is not present"))?;
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(idx)
+            .and_then(|h| h.as_ref())
+            .ok_or_else(|| format!("NCA section {idx} has no FsHeader"))?;
+
+        let sub = SubReader::new(self.reader, sec.byte_offset(), sec.byte_len())
+            .map_err(|e| format!("Failed to open NCA section {idx}: {e}"))?;
+
+        match fs_hdr.encryption_type {
+            EncryptionType::None => Ok(NcaSectionReader::Plain(sub)),
+            EncryptionType::AesCtr => {
+                let ctr =
+                    AesCtrReader::new(sub, self.ctr_key, fs_hdr.section_ctr, sec.byte_offset())
+                        .map_err(|e| format!("Failed to init AES-CTR for section {idx}: {e}"))?;
+                Ok(NcaSectionReader::Ctr(ctr))
+            }
+            EncryptionType::AesCtrEx => Err(format!(
+                "NCA section {idx} uses BKTR (AES-CTR-EX) and requires a base NCA for patched reading"
+            )),
+            other => Err(format!(
+                "Unsupported NCA section {idx} encryption type: {other:?}"
+            )),
+        }
+    }
+
+    /// Consume `self` and return an owned `SubReader` over section `idx`'s data payload.
+    pub fn into_section_data(self, idx: usize) -> Result<SubReader<NcaSectionReader<R>>, String> {
+        let sec = self
+            .header
+            .section_entries
+            .get(idx)
+            .copied()
+            .filter(|s| s.is_present())
+            .ok_or_else(|| format!("NCA section {idx} is not present"))?;
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(idx)
+            .and_then(|h| h.as_ref())
+            .ok_or_else(|| format!("NCA section {idx} has no FsHeader"))?;
+
+        let (data_offset, data_size) = match fs_hdr.hash_type {
+            HashType::HierarchicalSha256 => {
+                let info = fs_hdr
+                    .sha256_info
+                    .as_ref()
+                    .ok_or_else(|| format!("Missing HierarchicalSha256 info on section {idx}"))?;
+                (info.pfs0_offset, info.pfs0_size)
+            }
+            HashType::HierarchicalIntegrity => {
+                let ivfc = fs_hdr
+                    .ivfc_info
+                    .as_ref()
+                    .ok_or_else(|| format!("Missing IVFC info on section {idx}"))?;
+                let level = ivfc
+                    .data_level()
+                    .ok_or_else(|| format!("IVFC has no data level on section {idx}"))?;
+                (level.logical_offset, level.hash_data_size)
+            }
+            HashType::None | HashType::Auto => (0, sec.byte_len()),
+            other => {
+                return Err(format!(
+                    "Unsupported NCA section {idx} hash type: {other:?}"
+                ));
+            }
+        };
+
+        let raw = self.into_section_raw(idx)?;
+        SubReader::new(raw, data_offset, data_size)
+            .map_err(|e| format!("Failed to open data region of NCA section {idx}: {e}"))
+    }
+
+    /// Consume `self` and `base` and return an owned BKTR-patched RomFS data stream
+    /// using pre-parsed `relocation` and `subsection` tables (ideal for parallel workers).
+    #[allow(clippy::type_complexity)]
+    pub fn into_patched_romfs_data<B: Read + Seek>(
+        self,
+        patch_idx: usize,
+        base: Nca<B>,
+        base_idx: usize,
+        relocation: RelocationTable,
+        subsection: SubsectionTable,
+    ) -> Result<SubReader<PatchedRomfsReader<NcaSectionReader<B>, SubReader<R>>>, String> {
+        let sec = self
+            .header
+            .section_entries
+            .get(patch_idx)
+            .copied()
+            .filter(|s| s.is_present())
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} is not present"))?;
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(patch_idx)
+            .and_then(|h| h.as_ref())
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
+        let data_level = fs_hdr
+            .ivfc_info
+            .as_ref()
+            .and_then(IvfcInfo::data_level)
+            .copied()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} missing IVFC data level"))?;
+        let section_ctr = fs_hdr.section_ctr;
+        let ctr_key = self.ctr_key;
+
+        let base_raw = base.into_section_raw(base_idx)?;
+        let patch_enc = SubReader::new(self.reader, sec.byte_offset(), sec.byte_len())
+            .map_err(|e| format!("Failed to open patch NCA section {patch_idx}: {e}"))?;
+
+        let patched = PatchedRomfsReader::new(
+            base_raw,
+            patch_enc,
+            ctr_key,
+            section_ctr,
+            sec.byte_offset(),
+            relocation,
+            subsection,
+        );
+        SubReader::new(
+            patched,
+            data_level.logical_offset,
+            data_level.hash_data_size,
+        )
+        .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))
+    }
+
+    /// Parse the BKTR `RelocationTable` and `SubsectionTable` for patch section `patch_idx`.
+    pub fn read_bktr_tables(
+        &mut self,
+        patch_idx: usize,
+    ) -> Result<(RelocationTable, SubsectionTable), String> {
+        let sec = self
+            .header
+            .section_entries
+            .get(patch_idx)
+            .copied()
+            .filter(|s| s.is_present())
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} is not present"))?;
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(patch_idx)
+            .and_then(|h| h.as_ref())
+            .cloned()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
+        let bktr = fs_hdr
+            .bktr_info
+            .filter(BktrPatchInfo::is_valid)
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
+        if bktr.relocation_size > MAX_HASH_TABLE_SIZE || bktr.subsection_size > MAX_HASH_TABLE_SIZE
+        {
+            return Err("BKTR metadata table exceeds maximum allowed size".to_string());
+        }
+        let ctr_key = self.ctr_key;
+        let enc_sub = self.open_section_encrypted(patch_idx)?;
+        let mut ctr = AesCtrReader::new(enc_sub, ctr_key, fs_hdr.section_ctr, sec.byte_offset())
+            .map_err(|e| format!("Failed to init AES-CTR for BKTR tables: {e}"))?;
+
+        let mut rel = vec![0u8; bktr.relocation_size as usize];
+        read_exact_at(&mut ctr, bktr.relocation_offset, &mut rel)
+            .map_err(|e| format!("Failed to read BKTR relocation table: {e}"))?;
+        let mut sub = vec![0u8; bktr.subsection_size as usize];
+        read_exact_at(&mut ctr, bktr.subsection_offset, &mut sub)
+            .map_err(|e| format!("Failed to read BKTR subsection table: {e}"))?;
+        Ok((RelocationTable::parse(&rel)?, SubsectionTable::parse(&sub)?))
+    }
 }
 
 #[cfg(test)]

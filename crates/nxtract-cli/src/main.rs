@@ -81,8 +81,8 @@ COMMANDS:
         Extract .nsp, .nsz, .xci, .xcz, or .nup files.
         Options:
           -o, --output <DIR>    Output directory (must be new, empty, or resumable)
-          --backend <MODE>      Extraction backend: nstool (default) or native (pure Rust)
-          --nstool <PATH>       Override path to nstool executable
+          --backend <MODE>      Extraction backend: native (default, pure Rust) or nstool
+          --nstool <PATH>       Override path to nstool executable (only for --backend nstool)
           --keys <PATH>         Override path to prod.keys
           --no-verify           Skip SHA-256 verification for .nup extraction
           -q, --quiet           Suppress progress updates (still prints errors)
@@ -220,7 +220,7 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
     let mut output = None;
     let mut nstool = None;
     let mut keys = None;
-    let mut backend = ExtractBackendCli::Nstool;
+    let mut backend = ExtractBackendCli::Native;
     let mut verify = true;
     let mut quiet = false;
     let mut i = 0;
@@ -974,7 +974,7 @@ mod tests {
                 output: PathBuf::from("out_dir"),
                 nstool: Some(PathBuf::from("/bin/nstool")),
                 keys: Some(PathBuf::from("/tmp/prod.keys")),
-                backend: ExtractBackendCli::Nstool,
+                backend: ExtractBackendCli::Native,
                 verify: false,
                 quiet: true,
             }

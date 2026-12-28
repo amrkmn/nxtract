@@ -182,7 +182,7 @@ impl UnpackerApp {
 
         let tool_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Path to nstool executable")
+                .placeholder("Optional (native Rust extraction is built in)")
                 .default_value(tool_default)
         });
         let keys_input = cx.new(|cx| {

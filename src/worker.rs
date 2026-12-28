@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use nxtract_core::extractor::{
-    Extractor, InputBatchKind, ProgressEvent, RealRunner, classify_inputs, expand_user_path,
+    Extractor, InputBatchKind, ProgressEvent, classify_inputs, expand_user_path,
 };
 
 use crate::dialogs::open_notice_dialog;
@@ -346,9 +346,6 @@ impl UnpackerApp {
 
         let requires_nsp_tools = batch_kind == InputBatchKind::SwitchPackages;
         let mut missing = Vec::new();
-        if requires_nsp_tools && tool_raw.trim().is_empty() {
-            missing.push("NSTool executable");
-        }
         if requires_nsp_tools && keys_raw.trim().is_empty() {
             missing.push("prod.keys");
         }
@@ -371,15 +368,14 @@ impl UnpackerApp {
                 ),
                 _ => (
                     "Missing paths",
-                    "Choose NSTool executable, prod.keys, and an output folder before extracting."
-                        .to_string(),
+                    "Choose prod.keys and an output folder before extracting.".to_string(),
                 ),
             };
             open_notice_dialog(window, cx, title, detail);
             return;
         }
 
-        let tool = expand_user_path(&tool_raw);
+        let _ = tool_raw;
         let keys = expand_user_path(&keys_raw);
         let output = expand_user_path(&output_raw);
         let inputs = self.nsp_paths.clone();
@@ -427,12 +423,10 @@ impl UnpackerApp {
         thread::spawn(move || {
             let log_tx = tx.clone();
             let prog_tx = tx.clone();
-            let mut extractor = Extractor::new(
-                tool,
+            let mut extractor = Extractor::new_native(
                 keys,
                 output.clone(),
                 cancelled,
-                RealRunner,
                 move |line| {
                     let _ = log_tx.send(WorkerMessage::Log(line));
                 },

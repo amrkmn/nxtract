@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::extractor::ProgressEvent;
@@ -292,6 +293,205 @@ impl<R: Read + Seek> RomFs<R> {
     pub fn into_inner(self) -> R {
         self.reader
     }
+}
+
+/// Extract a pre-parsed RomFS tree in parallel using scoped worker threads.
+///
+/// Each worker thread invokes `open_reader()` once to obtain an independent `Read + Seek`
+/// stream (its own OS file handle), eliminating lock contention and seek conflicts.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_romfs_entries_parallel<R, F, P>(
+    dirs: &[PathBuf],
+    files: &[RomFsFileEntry],
+    out_dir: &Path,
+    stage_label: &str,
+    open_reader: F,
+    cancelled: &AtomicBool,
+    progress: &mut P,
+) -> Result<(usize, u64), String>
+where
+    R: Read + Seek,
+    F: Fn() -> Result<R, String> + Sync,
+    P: FnMut(ProgressEvent),
+{
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
+
+    for rel_dir in dirs {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("Extraction cancelled.".to_string());
+        }
+        let dir_path = out_dir.join(rel_dir);
+        fs::create_dir_all(&dir_path)
+            .map_err(|e| format!("Failed to create directory {}: {e}", dir_path.display()))?;
+    }
+
+    let total_files = files.len();
+    progress(ProgressEvent {
+        stage: stage_label.to_string(),
+        completed: 0,
+        total: Some(total_files),
+        current: String::new(),
+        current_bytes: 0,
+    });
+
+    if total_files == 0 {
+        return Ok((0, 0));
+    }
+
+    // Leave CPU/I/O headroom for the OS and GUI thread (1–4 concurrent workers).
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .saturating_sub(2)
+        .clamp(1, 4)
+        .min(total_files);
+
+    let open_reader = &open_reader;
+    let next_idx = AtomicUsize::new(0);
+    let completed_files = AtomicUsize::new(0);
+    let completed_bytes = AtomicU64::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let (tx, rx) = mpsc::channel::<ProgressEvent>();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next_idx = &next_idx;
+            let completed_files = &completed_files;
+            let completed_bytes = &completed_bytes;
+            let aborted = &aborted;
+            let first_err = &first_err;
+            scope.spawn(move || {
+                let mut reader = match open_reader() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        aborted.store(true, Ordering::SeqCst);
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        return;
+                    }
+                };
+                let mut buf = vec![0u8; IO_BUF_SIZE];
+                let mut last_emit = Instant::now();
+
+                loop {
+                    if cancelled.load(Ordering::SeqCst) || aborted.load(Ordering::SeqCst) {
+                        if cancelled.load(Ordering::SeqCst) {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some("Extraction cancelled.".to_string());
+                            }
+                        }
+                        return;
+                    }
+
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_files {
+                        return;
+                    }
+
+                    let entry = &files[idx];
+                    let dest = out_dir.join(&entry.rel_path);
+                    let res: Result<(), String> = (|| {
+                        if let Some(parent) = dest.parent()
+                            && !parent.exists()
+                        {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                format!("Failed to create parent dir for {}: {e}", dest.display())
+                            })?;
+                        }
+                        let out_file = File::create(&dest)
+                            .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+                        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
+                        let mut file_copied = 0u64;
+
+                        if entry.data_size > 0 {
+                            reader
+                                .seek(SeekFrom::Start(entry.data_offset))
+                                .map_err(|e| {
+                                    format!(
+                                        "Failed to seek to RomFS file {} at 0x{:X}: {e}",
+                                        entry.rel_path.display(),
+                                        entry.data_offset
+                                    )
+                                })?;
+                            let mut remaining = entry.data_size;
+                            while remaining > 0 {
+                                if cancelled.load(Ordering::SeqCst)
+                                    || aborted.load(Ordering::SeqCst)
+                                {
+                                    return Err("Extraction cancelled.".to_string());
+                                }
+                                let to_read = (buf.len() as u64).min(remaining) as usize;
+                                reader.read_exact(&mut buf[..to_read]).map_err(|e| {
+                                    format!(
+                                        "Failed to read RomFS file {}: {e}",
+                                        entry.rel_path.display()
+                                    )
+                                })?;
+                                writer.write_all(&buf[..to_read]).map_err(|e| {
+                                    format!("Failed to write {}: {e}", dest.display())
+                                })?;
+                                remaining -= to_read as u64;
+                                file_copied += to_read as u64;
+                                completed_bytes.fetch_add(to_read as u64, Ordering::Relaxed);
+
+                                if last_emit.elapsed() >= Duration::from_millis(80) {
+                                    let done = completed_files.load(Ordering::Relaxed);
+                                    let _ = tx.send(ProgressEvent {
+                                        stage: stage_label.to_string(),
+                                        completed: done,
+                                        total: Some(total_files),
+                                        current: entry.rel_path.to_string_lossy().into_owned(),
+                                        current_bytes: file_copied,
+                                    });
+                                    last_emit = Instant::now();
+                                }
+                            }
+                        }
+
+                        writer
+                            .flush()
+                            .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+                        completed_files.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })();
+
+                    if let Err(e) = res {
+                        aborted.store(true, Ordering::SeqCst);
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for ev in rx {
+            progress(ev);
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+
+    let total_copied = completed_bytes.load(Ordering::Relaxed);
+    progress(ProgressEvent {
+        stage: stage_label.to_string(),
+        completed: total_files,
+        total: Some(total_files),
+        current: String::new(),
+        current_bytes: total_copied,
+    });
+
+    Ok((total_files, total_copied))
 }
 
 struct DirEntryRaw<'a> {

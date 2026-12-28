@@ -24,34 +24,19 @@ impl UnpackerApp {
     ) -> Div {
         let output_entity = self.output_input.clone();
         let output_raw = self.output_input.read(cx).value().trim().to_string();
-        let tool_raw = self.tool_input.read(cx).value().trim().to_string();
+        let _ = &self.tool_input;
         let keys_raw = self.keys_input.read(cx).value().trim().to_string();
 
         let batch_kind = classify_inputs(&self.nsp_paths);
         let is_nup_mode = batch_kind == InputBatchKind::NupOnly;
 
-        let tool_ok = !tool_raw.is_empty() && expand_user_path(&tool_raw).is_file();
         let keys_ok = !keys_raw.is_empty() && expand_user_path(&keys_raw).is_file();
-        let tools_ready = is_nup_mode || (tool_ok && keys_ok);
+        let tools_ready = is_nup_mode || keys_ok;
 
-        let tool_name = if tool_ok {
-            expand_user_path(&tool_raw)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "nstool".to_string())
-        } else {
-            "nstool missing".to_string()
-        };
         let tools_summary = if is_nup_mode {
-            "Pure-Rust NUP mode · NSTool and prod.keys not required".to_string()
-        } else if tool_ok && keys_ok {
-            format!("Tools ready · {tool_name} · prod.keys found")
-        } else if !tool_ok && !keys_ok {
-            "Setup needed for Switch packages · NSTool and prod.keys not configured (.nup works without them)"
-                .to_string()
-        } else if !tool_ok {
-            "Setup needed for Switch packages · NSTool executable not found (.nup works without it)"
-                .to_string()
+            "Pure-Rust NUP mode · prod.keys not required".to_string()
+        } else if keys_ok {
+            "Native Rust extractor ready · prod.keys found".to_string()
         } else {
             "Setup needed for Switch packages · prod.keys not found (.nup works without it)"
                 .to_string()
