@@ -24,12 +24,20 @@ jobs:
             target: linux-x86_64
             bin: nxtract
             ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            bin: nxtract
+            ext: tar.gz
           - os: macos-latest
             target: macos-arm64
             bin: nxtract
             ext: tar.gz
           - os: windows-latest
             target: windows-x86_64
+            bin: nxtract.exe
+            ext: zip
+          - os: windows-11-arm
+            target: windows-arm64
             bin: nxtract.exe
             ext: zip
 

@@ -25,12 +25,18 @@ jobs:
           - os: ubuntu-latest
             bin: nxtract
             artifact: nxtract-linux-x86_64
+          - os: ubuntu-24.04-arm
+            bin: nxtract
+            artifact: nxtract-linux-arm64
           - os: macos-latest
             bin: nxtract
             artifact: nxtract-macos-arm64
           - os: windows-latest
             bin: nxtract.exe
             artifact: nxtract-windows-x86_64.exe
+          - os: windows-11-arm
+            bin: nxtract.exe
+            artifact: nxtract-windows-arm64.exe
 
     steps:
       - uses: actions/checkout@v4

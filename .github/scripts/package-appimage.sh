@@ -45,15 +45,22 @@ exec "${HERE}/usr/bin/nxtract" "$@"
 EOF
 chmod +x AppDir/AppRun
 
-if [ ! -x appimagetool-x86_64.AppImage ]; then
-  curl -fSL -o appimagetool-x86_64.AppImage \
-    "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
-  chmod +x appimagetool-x86_64.AppImage
+if [[ "${TARGET}" == *arm64* ]] || [[ "$(uname -m)" == "aarch64" ]]; then
+  APPIMAGE_ARCH="aarch64"
+else
+  APPIMAGE_ARCH="x86_64"
+fi
+APPIMAGETOOL="appimagetool-${APPIMAGE_ARCH}.AppImage"
+
+if [ ! -x "${APPIMAGETOOL}" ]; then
+  curl -fSL -o "${APPIMAGETOOL}" \
+    "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/${APPIMAGETOOL}"
+  chmod +x "${APPIMAGETOOL}"
 fi
 
 (
   cd dist
-  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ../appimagetool-x86_64.AppImage \
+  ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 "../${APPIMAGETOOL}" \
     -u "${UPDATE_INFO}" \
     ../AppDir \
     "${NAME}.AppImage"
