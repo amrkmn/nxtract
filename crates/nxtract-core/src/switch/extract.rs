@@ -274,10 +274,21 @@ where
     let mut pending_ncz: Vec<(String, PathBuf, u64, u64)> = Vec::new();
 
     // Pass 1: Index all containers, load tickets, and collect .cnmt.nca + content NCAs.
-    for input in inputs {
+    log("Scanning Switch containers (pure-Rust streaming, no temporary NCA copies).".to_string());
+    let total_inputs = inputs.len();
+    for (input_idx, input) in inputs.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
             return Err("Cancelled. Partial output was retained for resume.".to_string());
         }
+        let file_name = input
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| input.display().to_string());
+        log(format!(
+            "[{}/{}] Indexing {file_name}",
+            input_idx + 1,
+            total_inputs
+        ));
         let mut file =
             File::open(input).map_err(|e| format!("Failed to open {}: {e}", input.display()))?;
         let kind = detect_format(&mut file)
@@ -386,7 +397,13 @@ where
 
     // Pass 2: Decrypt and parse all .cnmt.nca files in memory (early keygen check).
     let mut raw_titles: Vec<Cnmt> = Vec::new();
-    for (name, src) in &cnmt_sources {
+    let total_cnmts = cnmt_sources.len();
+    for (cnmt_idx, (name, src)) in cnmt_sources.iter().enumerate() {
+        log(format!(
+            "Reading title metadata ({}/{})",
+            cnmt_idx + 1,
+            total_cnmts
+        ));
         let sub = src.open()?;
         let mut nca = Nca::open(sub, &keyset, &title_keys)
             .map_err(|e| format!("Failed to open {name}: {e}"))?;
@@ -835,5 +852,6 @@ where
         let _ = fs::remove_dir_all(wd);
     }
 
+    log(format!("Done. Files are in {}", out_dir.display()));
     Ok(())
 }
