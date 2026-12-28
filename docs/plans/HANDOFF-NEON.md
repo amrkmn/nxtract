@@ -252,8 +252,8 @@ Check `git status --porcelain` before committing to ensure `.gitignore`, `.gitat
 
 ---
 
-## 7. Decisions & Open Items
+## 7. Decisions (Locked In)
 
-1. **Personalized ticket RSA decryption (`rsa` crate) — *Open (recommended: optional Cargo feature)*:** Most `.nsp`/`.xci` dumps use common tickets (AES with `titlekek_XX`, no extra crate needed). Personalized tickets are tied to one specific Switch console and require `eticket_rsa_keypair` + the `rsa` crate. Confirm whether to add it behind an optional Cargo feature in Phase 6 (do not add `rsa` by default in Tier 1/2).
+1. **Personalized ticket RSA decryption (`rsa` crate) — *Decided*:** Do **not** add `rsa` by default. Common tickets (AES with `titlekek_XX`, no extra crate needed) cover almost all `.nsp`/`.nsz`/`.xci` dumps; put console-specific personalized ticket decryption (`eticket_rsa_keypair` + `rsa` crate) behind an optional Cargo feature in Phase 6.
 2. **Desktop GUI scope for Tier 2/3 — *Decided*:** Keep the GUI focused on game extraction (+ `NACP` title/version enrichment) while `nxtract-cli` exposes low-level `NSO0`/`NRO0`/`INI1`/`KIP1`/`CERT`/`NPDM`/`NAX0`/`SAVE`.
 3. **Checkpoint version — *Decided*:** Bump `STATE_VERSION` from `2` to `3` when moving to streaming native extraction (Phase 4).
