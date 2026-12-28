@@ -31,8 +31,8 @@ use nxtract_core::extractor::{
 };
 
 use ui::{
-    AppAssets, ICON_DOWNLOAD, NspEntryMeta, NupEntrySummary, UiPalette, analyze_nsp_entries,
-    app_icon_asset, icon_svg, inspect_nup_summary,
+    AppAssets, ICON_DOWNLOAD, NspEntryMeta, NspKind, NupEntrySummary, UiPalette,
+    analyze_nsp_entries, app_icon_asset, icon_svg, inspect_nup_summary,
 };
 
 pub(crate) const UI_FONT_FAMILY: &str = "Geist";
@@ -347,9 +347,13 @@ impl UnpackerApp {
         if !is_auto_or_empty {
             return;
         }
-        let next = self
-            .nsp_paths
-            .first()
+        let entries = analyze_nsp_entries(&self.nsp_paths, &self.nup_cache);
+        let chosen = entries
+            .iter()
+            .find(|e| e.kind == NspKind::Base)
+            .map(|e| &e.path)
+            .or_else(|| self.nsp_paths.first());
+        let next = chosen
             .map(|p| default_extract_dir(p).to_string_lossy().into_owned())
             .unwrap_or_default();
         self.auto_output_path = (!next.is_empty()).then(|| next.clone());
