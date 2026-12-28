@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod components;
 mod dialogs;
 mod screens;
@@ -12,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -26,13 +28,13 @@ use gpui_kit::*;
 
 use nxtract_core::config::{AppConfig, ThemePref, load_config, save_config};
 use nxtract_core::extractor::{
-    APP_NAME, APP_VERSION, ResumeStatus, check_resumable, detect_nstool, detect_prod_keys,
-    expand_user_path, is_nup_path, is_switch_package_path,
+    APP_NAME, ResumeStatus, check_resumable, detect_prod_keys, expand_user_path, is_nup_path,
+    is_switch_package_path,
 };
 
 use ui::{
-    AppAssets, ICON_DOWNLOAD, NspEntryMeta, NupEntrySummary, UiPalette, analyze_nsp_entries,
-    app_icon_asset, icon_svg, inspect_nup_summary,
+    AppAssets, ICON_DOWNLOAD, NspEntryMeta, NspKind, NupEntrySummary, UiPalette,
+    analyze_nsp_entries, app_icon_asset, icon_svg, inspect_nup_summary,
 };
 
 pub(crate) const UI_FONT_FAMILY: &str = "Geist";
@@ -68,7 +70,6 @@ struct ResumeCache {
 
 struct UnpackerApp {
     screen: AppScreen,
-    tool_input: Entity<InputState>,
     keys_input: Entity<InputState>,
     output_input: Entity<InputState>,
     auto_output_path: Option<String>,
@@ -157,34 +158,18 @@ impl UnpackerApp {
         });
         apply_theme_pref(initial_theme, window, cx);
 
-        let saved_tool = saved
-            .nstool_path
-            .as_deref()
-            .map(expand_user_path)
-            .filter(|p| p.is_file());
-        let resolved_tool = saved_tool.or_else(detect_nstool);
-
         let saved_keys = saved
             .keys_path
             .as_deref()
             .map(expand_user_path)
             .filter(|p| p.is_file());
-        let resolved_keys = saved_keys.or_else(|| detect_prod_keys(resolved_tool.as_deref()));
+        let resolved_keys = saved_keys.or_else(detect_prod_keys);
 
-        let tool_default = resolved_tool
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let keys_default = resolved_keys
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let tool_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Path to nstool executable")
-                .default_value(tool_default)
-        });
         let keys_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Path to prod.keys")
@@ -218,7 +203,6 @@ impl UnpackerApp {
         });
         Self {
             screen: AppScreen::Ready,
-            tool_input,
             keys_input,
             output_input,
             auto_output_path: None,
@@ -302,14 +286,12 @@ impl UnpackerApp {
     }
 
     fn persist_config(&self, cx: &App) {
-        let tool = self.tool_input.read(cx).value().trim().to_string();
         let keys = self.keys_input.read(cx).value().trim().to_string();
         let (last_output, last_inputs) = match &self.pending_session {
             Some((out, ins)) => (Some(out.clone()), ins.clone()),
             None => (None, Vec::new()),
         };
         save_config(&AppConfig {
-            nstool_path: (!tool.is_empty()).then_some(tool),
             keys_path: (!keys.is_empty()).then_some(keys),
             theme: Some(self.theme_pref),
             last_output,
@@ -367,9 +349,13 @@ impl UnpackerApp {
         if !is_auto_or_empty {
             return;
         }
-        let next = self
-            .nsp_paths
-            .first()
+        let entries = analyze_nsp_entries(&self.nsp_paths, &self.nup_cache);
+        let chosen = entries
+            .iter()
+            .find(|e| e.kind == NspKind::Base)
+            .map(|e| &e.path)
+            .or_else(|| self.nsp_paths.first());
+        let next = chosen
             .map(|p| default_extract_dir(p).to_string_lossy().into_owned())
             .unwrap_or_default();
         self.auto_output_path = (!next.is_empty()).then(|| next.clone());
@@ -451,7 +437,7 @@ impl UnpackerApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select .nsp, .nsz, .xci, .xcz, or .nup files".into()),
+            prompt: Some("Select Switch package files".into()),
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -676,7 +662,7 @@ impl Render for UnpackerApp {
                                         .child("Drop Switch game files here"),
                                 )
                                 .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
-                                    "Files or folders containing .nsp / .nsz / .xci / .xcz / .nup",
+                                    "Files or folders containing supported Switch packages",
                                 )),
                         ),
                 )
@@ -684,12 +670,45 @@ impl Render for UnpackerApp {
     }
 }
 
-fn main() {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("{APP_NAME} {APP_VERSION}");
-        return;
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation<'a> {
+    Gui,
+    Cli(&'a [String]),
+}
+
+fn classify_invocation(args: &[String]) -> Result<Invocation<'_>, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(Invocation::Gui);
+    };
+
+    if first == "gui" {
+        if args.len() > 1 {
+            return Err(format!(
+                "Unexpected argument for gui: {}\nRun `nxtract --help` for usage.",
+                args[1]
+            ));
+        }
+        return Ok(Invocation::Gui);
     }
 
+    Ok(Invocation::Cli(args))
+}
+
+#[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    // Best-effort attach to the invoking terminal (PowerShell, cmd.exe,
+    // Windows Terminal). Redirected/piped standard handles are preserved by
+    // Windows; if there is no parent console, AttachConsole fails harmlessly.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn run_gui() {
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
         cx.set_app_identity("nxtract", APP_NAME);
@@ -710,4 +729,73 @@ fn main() {
         )
         .detach_and_log_err(cx);
     });
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    match classify_invocation(&args) {
+        Ok(Invocation::Gui) => {
+            run_gui();
+            ExitCode::SUCCESS
+        }
+        Ok(Invocation::Cli(cli_args)) => {
+            #[cfg(windows)]
+            attach_parent_console_if_needed();
+            cli::run(cli_args)
+        }
+        Err(err) => {
+            #[cfg(windows)]
+            attach_parent_console_if_needed();
+            eprintln!("Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::{Invocation, classify_invocation};
+    use crate::cli;
+    use std::process::ExitCode;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn test_classify_gui_invocations() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(classify_invocation(&empty), Ok(Invocation::Gui));
+
+        let gui = s(&["gui"]);
+        assert_eq!(classify_invocation(&gui), Ok(Invocation::Gui));
+
+        let gui_extra = s(&["gui", "--unexpected"]);
+        let err = classify_invocation(&gui_extra).unwrap_err();
+        assert!(err.contains("Unexpected argument for gui: --unexpected"));
+    }
+
+    #[test]
+    fn test_classify_cli_invocations_and_passthrough() {
+        for token in ["-h", "--help", "help", "-V", "--version", "version"] {
+            let args = s(&[token]);
+            assert_eq!(classify_invocation(&args), Ok(Invocation::Cli(&args)));
+        }
+
+        for cmd in [
+            vec!["detect", "--keys", "/tmp/prod.keys"],
+            vec!["inspect", "game.xci"],
+            vec!["status", "out", "base.nsp"],
+            vec!["extract", "base.nsp", "-o", "out", "--quiet"],
+            vec!["verify", "dir_a", "dir_b", "--ignore-meta"],
+        ] {
+            let args = s(&cmd);
+            assert_eq!(classify_invocation(&args), Ok(Invocation::Cli(&args)));
+        }
+
+        let unknown = s(&["typo", "--flag"]);
+        assert_eq!(classify_invocation(&unknown), Ok(Invocation::Cli(&unknown)));
+        assert_eq!(cli::run(&unknown), ExitCode::FAILURE);
+    }
 }

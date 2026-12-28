@@ -41,8 +41,6 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
-    pub nstool_path: Option<String>,
-    #[serde(default)]
     pub keys_path: Option<String>,
     #[serde(
         default,
@@ -125,7 +123,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nxtract").join("config.json");
         let cfg = AppConfig {
-            nstool_path: Some("/usr/local/bin/nstool".to_string()),
             keys_path: Some("/home/user/.switch/prod.keys".to_string()),
             theme: Some(ThemePref::Dark),
             last_output: Some("/home/user/Games/Out".to_string()),
@@ -137,16 +134,16 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_system_theme_falls_back_to_none() {
+    fn test_legacy_config_with_nstool_path_and_system_theme_loads_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         fs::write(
             &path,
-            r#"{"nstool_path": "/usr/local/bin/nstool", "theme": "system"}"#,
+            r#"{"nstool_path": "/usr/local/bin/nstool", "keys_path": "/tmp/prod.keys", "theme": "system"}"#,
         )
         .unwrap();
         let loaded = load_config_from(&path);
-        assert_eq!(loaded.nstool_path.as_deref(), Some("/usr/local/bin/nstool"));
+        assert_eq!(loaded.keys_path.as_deref(), Some("/tmp/prod.keys"));
         assert_eq!(loaded.theme, None);
     }
 

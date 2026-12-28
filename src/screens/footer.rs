@@ -3,7 +3,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use nxtract_core::extractor::{
-    APP_VERSION, InputBatchKind, NSTOOL_CREDIT, ResumeStatus, classify_inputs, expand_user_path,
+    APP_VERSION, InputBatchKind, ResumeStatus, classify_inputs, expand_user_path,
 };
 
 use crate::ui::{
@@ -35,10 +35,9 @@ impl UnpackerApp {
                 };
                 let batch_kind = classify_inputs(&self.nsp_paths);
                 let left_sub = if count == 0 {
-                    "Add .nsp, .nsz, .xci, .xcz, or .nup files and an output folder to start"
-                        .to_string()
+                    "Add package files and an output folder to start".to_string()
                 } else if batch_kind == InputBatchKind::NupOnly {
-                    "Pure-Rust extraction · no NSTool or prod.keys required".to_string()
+                    "NUP archive extraction · no prod.keys required".to_string()
                 } else if batch_kind == InputBatchKind::Mixed {
                     "Mixed .nup and Switch package files — extract them in separate runs"
                         .to_string()
@@ -380,7 +379,7 @@ impl UnpackerApp {
                         div()
                             .text_size(px(12.0))
                             .text_color(pal.text_muted)
-                            .child(format!("v{APP_VERSION} · {NSTOOL_CREDIT}")),
+                            .child(format!("v{APP_VERSION} · Switch Package Extractor")),
                     )
                     .child(
                         div()

@@ -24,12 +24,20 @@ jobs:
             target: linux-x86_64
             bin: nxtract
             ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            bin: nxtract
+            ext: tar.gz
           - os: macos-latest
-            target: macos-arm64
+            target: macos-aarch64
             bin: nxtract
             ext: tar.gz
           - os: windows-latest
             target: windows-x86_64
+            bin: nxtract.exe
+            ext: zip
+          - os: windows-11-arm
+            target: windows-aarch64
             bin: nxtract.exe
             ext: zip
 
@@ -69,7 +77,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run unit tests
-        run: cargo test --workspace --lib --release
+        run: cargo test --workspace --release
 
       - name: Build release binary
         run: cargo build --release

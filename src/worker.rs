@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use nxtract_core::extractor::{
-    Extractor, InputBatchKind, ProgressEvent, RealRunner, classify_inputs, expand_user_path,
+    Extractor, InputBatchKind, ProgressEvent, classify_inputs, expand_user_path,
 };
 
 use crate::dialogs::open_notice_dialog;
@@ -64,10 +64,13 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
         Some(1)
     } else if trimmed.starts_with("Extracting NSP ")
         || trimmed.starts_with("Extracting Switch ")
+        || trimmed.starts_with("Scanning Switch ")
         || trimmed.starts_with("Decompressing NCZ")
+        || trimmed.starts_with("Decompressing ")
         || trimmed.starts_with("Reading title metadata")
         || trimmed.starts_with("Opened ")
         || trimmed.starts_with("[NUP]")
+        || trimmed.contains("] Indexing ")
         || trimmed.contains("] Unpacking ")
         || trimmed.contains("] Extracting ")
         || trimmed.contains("] Skipping already unpacked ")
@@ -308,7 +311,6 @@ impl UnpackerApp {
         if self.running {
             return;
         }
-        let tool_raw = self.tool_input.read(cx).value().to_string();
         let keys_raw = self.keys_input.read(cx).value().to_string();
         let output_raw = self.output_input.read(cx).value().to_string();
 
@@ -319,7 +321,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "No game files",
-                    "Add at least one .nsp, .nsz, .xci, .xcz, or .nup file before extracting.",
+                    "Add at least one supported package file before extracting.",
                 );
                 return;
             }
@@ -328,7 +330,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Mixed file types",
-                    "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run. Extract them separately.",
+                    "Cannot mix NUP archives with standard Switch packages in the same extraction run. Extract them separately.",
                 );
                 return;
             }
@@ -337,7 +339,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Unsupported files",
-                    "All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.",
+                    "All inputs must be supported Switch package files.",
                 );
                 return;
             }
@@ -346,9 +348,6 @@ impl UnpackerApp {
 
         let requires_nsp_tools = batch_kind == InputBatchKind::SwitchPackages;
         let mut missing = Vec::new();
-        if requires_nsp_tools && tool_raw.trim().is_empty() {
-            missing.push("NSTool executable");
-        }
         if requires_nsp_tools && keys_raw.trim().is_empty() {
             missing.push("prod.keys");
         }
@@ -371,15 +370,13 @@ impl UnpackerApp {
                 ),
                 _ => (
                     "Missing paths",
-                    "Choose NSTool executable, prod.keys, and an output folder before extracting."
-                        .to_string(),
+                    "Choose prod.keys and an output folder before extracting.".to_string(),
                 ),
             };
             open_notice_dialog(window, cx, title, detail);
             return;
         }
 
-        let tool = expand_user_path(&tool_raw);
         let keys = expand_user_path(&keys_raw);
         let output = expand_user_path(&output_raw);
         let inputs = self.nsp_paths.clone();
@@ -428,11 +425,9 @@ impl UnpackerApp {
             let log_tx = tx.clone();
             let prog_tx = tx.clone();
             let mut extractor = Extractor::new(
-                tool,
                 keys,
                 output.clone(),
                 cancelled,
-                RealRunner,
                 move |line| {
                     let _ = log_tx.send(WorkerMessage::Log(line));
                 },
@@ -444,10 +439,7 @@ impl UnpackerApp {
                 Ok(()) => {
                     let _ = tx.send(WorkerMessage::Done(output));
                 }
-                Err(mut detail) => {
-                    if let Some(work) = extractor.work {
-                        detail.push_str(&format!("\nWorking files retained: {}", work.display()));
-                    }
+                Err(detail) => {
                     let _ = tx.send(WorkerMessage::Error(detail));
                 }
             }

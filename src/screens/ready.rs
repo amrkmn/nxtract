@@ -24,34 +24,18 @@ impl UnpackerApp {
     ) -> Div {
         let output_entity = self.output_input.clone();
         let output_raw = self.output_input.read(cx).value().trim().to_string();
-        let tool_raw = self.tool_input.read(cx).value().trim().to_string();
         let keys_raw = self.keys_input.read(cx).value().trim().to_string();
 
         let batch_kind = classify_inputs(&self.nsp_paths);
         let is_nup_mode = batch_kind == InputBatchKind::NupOnly;
 
-        let tool_ok = !tool_raw.is_empty() && expand_user_path(&tool_raw).is_file();
         let keys_ok = !keys_raw.is_empty() && expand_user_path(&keys_raw).is_file();
-        let tools_ready = is_nup_mode || (tool_ok && keys_ok);
+        let tools_ready = is_nup_mode || keys_ok;
 
-        let tool_name = if tool_ok {
-            expand_user_path(&tool_raw)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "nstool".to_string())
-        } else {
-            "nstool missing".to_string()
-        };
         let tools_summary = if is_nup_mode {
-            "Pure-Rust NUP mode · NSTool and prod.keys not required".to_string()
-        } else if tool_ok && keys_ok {
-            format!("Tools ready · {tool_name} · prod.keys found")
-        } else if !tool_ok && !keys_ok {
-            "Setup needed for Switch packages · NSTool and prod.keys not configured (.nup works without them)"
-                .to_string()
-        } else if !tool_ok {
-            "Setup needed for Switch packages · NSTool executable not found (.nup works without it)"
-                .to_string()
+            "NUP mode · prod.keys not required".to_string()
+        } else if keys_ok {
+            "Ready · prod.keys found".to_string()
         } else {
             "Setup needed for Switch packages · prod.keys not found (.nup works without it)"
                 .to_string()
@@ -102,13 +86,13 @@ impl UnpackerApp {
             .map(|e| e.version_label.clone());
 
         let files_summary = if entries.is_empty() {
-            "Add .nsp, .nsz, .xci, .xcz (base, updates, DLC) or .nup files".to_string()
+            "Add Switch package files (base, updates, DLC)".to_string()
         } else if batch_kind == InputBatchKind::Mixed {
-            "Cannot mix .nup with .nsp/.nsz/.xci/.xcz in one run — remove one type to continue"
+            "Cannot mix NUP archives with standard Switch packages in one run — remove one type to continue"
                 .to_string()
         } else if is_nup_mode {
             if entries.len() == 1 {
-                "1 NUP archive · pure-Rust extraction (no keys needed)".to_string()
+                "1 NUP archive · no keys needed".to_string()
             } else {
                 format!(
                     "{} NUP archives · each extracted into its own subfolder",
@@ -278,9 +262,9 @@ impl UnpackerApp {
         }
 
         let drop_label = if entries.is_empty() {
-            "Drop .nsp, .nsz, .xci, .xcz, or .nup files here, or click Add files"
+            "Drop package files here, or click Add files"
         } else {
-            "Drop more .nsp, .nsz, .xci, .xcz, or .nup files here"
+            "Drop more package files here"
         };
 
         let is_resumable = !output_raw.is_empty()
