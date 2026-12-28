@@ -321,7 +321,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "No game files",
-                    "Add at least one .nsp, .nsz, .xci, .xcz, or .nup file before extracting.",
+                    "Add at least one supported package file before extracting.",
                 );
                 return;
             }
@@ -330,7 +330,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Mixed file types",
-                    "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run. Extract them separately.",
+                    "Cannot mix NUP archives with standard Switch packages in the same extraction run. Extract them separately.",
                 );
                 return;
             }
@@ -339,7 +339,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Unsupported files",
-                    "All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.",
+                    "All inputs must be supported Switch package files.",
                 );
                 return;
             }

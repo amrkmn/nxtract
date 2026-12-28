@@ -35,8 +35,7 @@ impl UnpackerApp {
                 };
                 let batch_kind = classify_inputs(&self.nsp_paths);
                 let left_sub = if count == 0 {
-                    "Add .nsp, .nsz, .xci, .xcz, or .nup files and an output folder to start"
-                        .to_string()
+                    "Add package files and an output folder to start".to_string()
                 } else if batch_kind == InputBatchKind::NupOnly {
                     "NUP archive extraction · no prod.keys required".to_string()
                 } else if batch_kind == InputBatchKind::Mixed {

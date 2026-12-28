@@ -54,7 +54,7 @@ impl UnpackerApp {
     pub(crate) fn open_paste_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paste_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Paste .nsp, .nsz, .xci, .xcz, or .nup paths here, one per line (quoted paths are accepted)")
+                .placeholder("Paste package paths here, one per line (quoted paths are accepted)")
         });
         let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -195,7 +195,7 @@ impl UnpackerApp {
     pub(crate) fn open_credits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let credits_body = format!(
             "{APP_NAME} {APP_VERSION}\n\
-            Nintendo Switch package extractor (.nsp, .nsz, .xci, .xcz, .nup).\n\
+            Nintendo Switch package extractor.\n\
             Cross-platform Rust/GPUI rewrite following https://github.com/adombs/nsp-unpacker\n\
             Original NSP Unpacker copyright (c) 2026 adombs (MIT License).\n\
             This is an independent project and is not affiliated with or endorsed by the original author.\n\n\

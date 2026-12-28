@@ -86,9 +86,9 @@ impl UnpackerApp {
             .map(|e| e.version_label.clone());
 
         let files_summary = if entries.is_empty() {
-            "Add .nsp, .nsz, .xci, .xcz (base, updates, DLC) or .nup files".to_string()
+            "Add Switch package files (base, updates, DLC)".to_string()
         } else if batch_kind == InputBatchKind::Mixed {
-            "Cannot mix .nup with .nsp/.nsz/.xci/.xcz in one run — remove one type to continue"
+            "Cannot mix NUP archives with standard Switch packages in one run — remove one type to continue"
                 .to_string()
         } else if is_nup_mode {
             if entries.len() == 1 {
@@ -262,9 +262,9 @@ impl UnpackerApp {
         }
 
         let drop_label = if entries.is_empty() {
-            "Drop .nsp, .nsz, .xci, .xcz, or .nup files here, or click Add files"
+            "Drop package files here, or click Add files"
         } else {
-            "Drop more .nsp, .nsz, .xci, .xcz, or .nup files here"
+            "Drop more package files here"
         };
 
         let is_resumable = !output_raw.is_empty()

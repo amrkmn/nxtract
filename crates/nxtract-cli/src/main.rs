@@ -76,17 +76,16 @@ USAGE:
 
 COMMANDS:
     extract <INPUT>... -o <OUTPUT>
-        Extract .nsp, .nsz, .xci, .xcz, or .nup files.
+        Extract supported Switch package files.
         Options:
           -o, --output <DIR>    Output directory (must be new, empty, or resumable)
           --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
           --keys <PATH>         Override path to prod.keys
-          --no-verify           Skip SHA-256 verification for .nup extraction
+          --no-verify           Skip SHA-256 verification for NUP extraction
           -q, --quiet           Suppress progress updates (still prints errors)
 
     inspect <INPUT>...
-        Inspect .nup, .nsp, .nsz, .xci, .xcz, .nca, .romfs, .nacp, .tik, .cert,
-        .npdm, .nso, .nro, .ini, .kip, .nax0, .pk11, .pk21, or save files.
+        Inspect supported Switch containers, archives, and asset files.
         Options:
           --keys <PATH>         Path to prod.keys (decrypts CNMT/NACP/NCA metadata)
 
@@ -939,16 +938,16 @@ fn cmd_extract(
     let batch_kind = classify_inputs(inputs);
     match batch_kind {
         InputBatchKind::Empty => {
-            return Err("Choose at least one .nsp, .nsz, .xci, .xcz, or .nup file.".to_string());
+            return Err("Choose at least one supported package file.".to_string());
         }
         InputBatchKind::Mixed => {
             return Err(
-                "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run."
+                "Cannot mix NUP archives with standard Switch packages in the same extraction run."
                     .to_string(),
             );
         }
         InputBatchKind::Unsupported => {
-            return Err("All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.".to_string());
+            return Err("All inputs must be supported Switch package files.".to_string());
         }
         InputBatchKind::NupOnly | InputBatchKind::SwitchPackages => {}
     }

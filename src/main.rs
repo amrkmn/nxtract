@@ -435,7 +435,7 @@ impl UnpackerApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select .nsp, .nsz, .xci, .xcz, or .nup files".into()),
+            prompt: Some("Select Switch package files".into()),
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -660,7 +660,7 @@ impl Render for UnpackerApp {
                                         .child("Drop Switch game files here"),
                                 )
                                 .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
-                                    "Files or folders containing .nsp / .nsz / .xci / .xcz / .nup",
+                                    "Files or folders containing supported Switch packages",
                                 )),
                         ),
                 )
