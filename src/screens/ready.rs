@@ -293,30 +293,57 @@ impl UnpackerApp {
             .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
                 "Merge a base game, its updates and DLC into one folder. The newest update wins.",
             ))
-            // Inline CLI PATH notice bar (shown when bundled nxtract-cli isn't on PATH)
+            // Inline CLI PATH notice bar (shown when bundled nxtract-cli is missing, outdated, or updated)
             .when(show_cli_notice, |el| {
-                let (icon, icon_color, title, detail, show_add_btn) = match cli_notice_state {
+                let (icon, icon_color, title, detail, action_label) = match cli_notice_state {
                     CliPathNotice::Available { .. } => (
                         ICON_INFO,
                         pal.progress,
-                        "Add nxtract-cli to PATH?",
+                        "Add nxtract-cli to PATH?".to_string(),
                         "Run nxtract-cli from any terminal for headless extraction and inspection."
                             .to_string(),
-                        true,
+                        Some("Add to PATH"),
+                    ),
+                    CliPathNotice::Outdated {
+                        installed_version,
+                        bundled_version,
+                        ..
+                    } => (
+                        ICON_INFO,
+                        pal.progress,
+                        format!("Update nxtract-cli to v{bundled_version}?"),
+                        format!(
+                            "Installed nxtract-cli is v{installed_version}. Update it to match this app."
+                        ),
+                        Some("Update CLI"),
+                    ),
+                    CliPathNotice::BrokenLink { .. } => (
+                        ICON_ALERT,
+                        pal.warn,
+                        "Repair nxtract-cli on PATH?".to_string(),
+                        "The existing nxtract-cli symlink points to a missing file.".to_string(),
+                        Some("Repair"),
                     ),
                     CliPathNotice::Installed { message } => (
                         ICON_CHECK,
                         pal.success,
-                        "nxtract-cli added to PATH",
+                        "nxtract-cli added to PATH".to_string(),
                         message,
-                        false,
+                        None,
+                    ),
+                    CliPathNotice::Updated { message } => (
+                        ICON_CHECK,
+                        pal.success,
+                        "nxtract-cli updated".to_string(),
+                        message,
+                        None,
                     ),
                     CliPathNotice::Error { message } => (
                         ICON_ALERT,
                         pal.warn,
-                        "Could not add nxtract-cli to PATH",
+                        "Could not update nxtract-cli on PATH".to_string(),
                         message,
-                        false,
+                        None,
                     ),
                     CliPathNotice::Hidden => unreachable!(),
                 };
@@ -375,7 +402,7 @@ impl UnpackerApp {
                                 }))
                                 .child("Dismiss"),
                         )
-                        .when(show_add_btn, |row| {
+                        .when_some(action_label, |row, label| {
                             row.child(
                                 div()
                                     .id("cli-notice-install-btn")
@@ -394,7 +421,7 @@ impl UnpackerApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.add_cli_to_path(cx);
                                     }))
-                                    .child("Add to PATH"),
+                                    .child(label),
                             )
                         }),
                 )

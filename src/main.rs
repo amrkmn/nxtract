@@ -101,6 +101,7 @@ struct UnpackerApp {
     show_resume_banner: bool,
     resume_cache: Option<ResumeCache>,
     cli_path_notice_dismissed: bool,
+    managed_cli_path: Option<String>,
     cli_path_notice: CliPathNotice,
 }
 
@@ -209,7 +210,10 @@ impl UnpackerApp {
                 .soft_wrap(true)
         });
         let cli_path_notice_dismissed = saved.cli_path_notice_dismissed;
-        let cli_path_notice = detect_cli_path_notice(cli_path_notice_dismissed);
+        let managed_cli_path = saved.managed_cli_path.clone();
+        let managed_path_buf = managed_cli_path.as_deref().map(expand_user_path);
+        let cli_path_notice =
+            detect_cli_path_notice(cli_path_notice_dismissed, managed_path_buf.as_deref());
 
         Self {
             screen: AppScreen::Ready,
@@ -242,6 +246,7 @@ impl UnpackerApp {
             pending_session,
             resume_cache: None,
             cli_path_notice_dismissed,
+            managed_cli_path,
             cli_path_notice,
         }
     }
@@ -307,17 +312,27 @@ impl UnpackerApp {
             last_output,
             last_inputs,
             cli_path_notice_dismissed: self.cli_path_notice_dismissed,
+            managed_cli_path: self.managed_cli_path.clone(),
         });
     }
 
     pub(crate) fn add_cli_to_path(&mut self, cx: &mut Context<Self>) {
-        let CliPathNotice::Available { ref cli_path } = self.cli_path_notice else {
-            return;
+        let (cli_path, is_update) = match &self.cli_path_notice {
+            CliPathNotice::Available { cli_path } => (cli_path.clone(), false),
+            CliPathNotice::Outdated { cli_path, .. } | CliPathNotice::BrokenLink { cli_path } => {
+                (cli_path.clone(), true)
+            }
+            _ => return,
         };
-        match install_cli_to_path(cli_path) {
-            Ok(message) => {
-                self.cli_path_notice = CliPathNotice::Installed { message };
-                self.cli_path_notice_dismissed = true;
+        match install_cli_to_path(&cli_path, None, is_update) {
+            Ok((dest, message)) => {
+                self.managed_cli_path = Some(dest.to_string_lossy().into_owned());
+                self.cli_path_notice = if is_update {
+                    CliPathNotice::Updated { message }
+                } else {
+                    CliPathNotice::Installed { message }
+                };
+                self.cli_path_notice_dismissed = false;
                 self.persist_config(cx);
             }
             Err(message) => {
@@ -328,9 +343,12 @@ impl UnpackerApp {
     }
 
     pub(crate) fn dismiss_cli_path_notice(&mut self, cx: &mut Context<Self>) {
+        let should_persist_dismiss = matches!(self.cli_path_notice, CliPathNotice::Available { .. });
         self.cli_path_notice = CliPathNotice::Hidden;
-        self.cli_path_notice_dismissed = true;
-        self.persist_config(cx);
+        if should_persist_dismiss {
+            self.cli_path_notice_dismissed = true;
+            self.persist_config(cx);
+        }
         cx.notify();
     }
 
