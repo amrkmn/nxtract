@@ -1,3 +1,5 @@
+mod completions;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
@@ -7,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::completions::Shell;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use nxtract_core::config::{config_path, load_config};
@@ -66,6 +69,9 @@ enum CliCommand {
         dir_b: PathBuf,
         ignore_meta: bool,
     },
+    Completions {
+        shell: Option<Shell>,
+    },
 }
 
 fn print_help() {
@@ -105,6 +111,9 @@ COMMANDS:
         Options:
             --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
 
+    completions <SHELL>
+        Print shell completion script to stdout (bash, zsh, fish, powershell).
+
     help, -h, --help              Print this help message
     version, -V, --version        Print version information"
     );
@@ -123,6 +132,7 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "status" => parse_status(&args[1..]),
         "extract" => parse_extract(&args[1..]),
         "verify" => parse_verify(&args[1..]),
+        "completions" => parse_completions(&args[1..]),
         other => Err(format!(
             "Unknown command: {other}\nRun `nxtract-cli --help` for usage."
         )),
@@ -263,6 +273,51 @@ fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
         dir_a,
         dir_b,
         ignore_meta,
+    })
+}
+
+fn print_completions_help() {
+    println!(
+        "Generate shell completion scripts for nxtract-cli.
+
+USAGE:
+    nxtract-cli completions <SHELL>
+
+SHELLS:
+    bash          Bash completion script
+    zsh           Zsh completion script
+    fish          Fish completion script
+    powershell    PowerShell completion script (alias: pwsh)
+
+EXAMPLES:
+    nxtract-cli completions bash > ~/.local/share/bash-completion/completions/nxtract-cli
+    nxtract-cli completions zsh > ~/.zfunc/_nxtract-cli
+    nxtract-cli completions fish > ~/.config/fish/completions/nxtract-cli.fish
+    nxtract-cli completions powershell | Out-String | Invoke-Expression"
+    );
+}
+
+fn parse_completions(args: &[String]) -> Result<CliCommand, String> {
+    let mut shell_arg: Option<&str> = None;
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Completions { shell: None }),
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown option for completions: {s}"));
+            }
+            val => {
+                if shell_arg.is_some() {
+                    return Err(format!("Unexpected argument for completions: {val}"));
+                }
+                shell_arg = Some(val);
+            }
+        }
+    }
+    let Some(name) = shell_arg else {
+        return Ok(CliCommand::Completions { shell: None });
+    };
+    Ok(CliCommand::Completions {
+        shell: Some(Shell::parse(name)?),
     })
 }
 
@@ -1194,6 +1249,14 @@ fn execute(args: &[String]) -> Result<(), String> {
             dir_b,
             ignore_meta,
         } => cmd_verify(&dir_a, &dir_b, ignore_meta),
+        CliCommand::Completions { shell: Some(shell) } => {
+            print!("{}", shell.script());
+            Ok(())
+        }
+        CliCommand::Completions { shell: None } => {
+            print_completions_help();
+            Ok(())
+        }
     }
 }
 
@@ -1282,6 +1345,28 @@ mod tests {
             parse_args(&s(&["detect"])).unwrap(),
             CliCommand::Detect { keys: None }
         );
+        assert_eq!(
+            parse_args(&s(&["completions", "bash"])).unwrap(),
+            CliCommand::Completions {
+                shell: Some(Shell::Bash),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["completions", "pwsh"])).unwrap(),
+            CliCommand::Completions {
+                shell: Some(Shell::PowerShell),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["completions"])).unwrap(),
+            CliCommand::Completions { shell: None }
+        );
+        assert_eq!(
+            parse_args(&s(&["completions", "--help"])).unwrap(),
+            CliCommand::Completions { shell: None }
+        );
+        assert!(parse_args(&s(&["completions", "unknown"])).is_err());
+        assert!(parse_args(&s(&["completions", "bash", "extra"])).is_err());
     }
 
     #[test]
