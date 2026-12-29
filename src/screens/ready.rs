@@ -341,7 +341,7 @@ impl UnpackerApp {
                     CliPathNotice::Error { message } => (
                         ICON_ALERT,
                         pal.warn,
-                        "Could not update nxtract-cli on PATH".to_string(),
+                        "Could not configure nxtract-cli on PATH".to_string(),
                         message,
                         None,
                     ),

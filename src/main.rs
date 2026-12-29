@@ -210,12 +210,21 @@ impl UnpackerApp {
                 .soft_wrap(true)
         });
         let cli_path_notice_dismissed = saved.cli_path_notice_dismissed;
-        let managed_cli_path = saved.managed_cli_path.clone();
+        let mut managed_cli_path = saved.managed_cli_path.clone();
         let managed_path_buf = managed_cli_path.as_deref().map(expand_user_path);
-        let cli_path_notice =
+        let cli_detection =
             detect_cli_path_notice(cli_path_notice_dismissed, managed_path_buf.as_deref());
+        let mut should_persist_managed_cli = false;
+        if let Some(updated_dest) = cli_detection.updated_managed_path {
+            let updated_str = updated_dest.to_string_lossy().into_owned();
+            if managed_cli_path.as_deref() != Some(updated_str.as_str()) {
+                managed_cli_path = Some(updated_str);
+                should_persist_managed_cli = true;
+            }
+        }
+        let cli_path_notice = cli_detection.notice;
 
-        Self {
+        let app = Self {
             screen: AppScreen::Ready,
             keys_input,
             output_input,
@@ -248,7 +257,11 @@ impl UnpackerApp {
             cli_path_notice_dismissed,
             managed_cli_path,
             cli_path_notice,
+        };
+        if should_persist_managed_cli {
+            app.persist_config(cx);
         }
+        app
     }
 
     pub(crate) fn invalidate_resume_cache(&mut self) {
@@ -317,14 +330,20 @@ impl UnpackerApp {
     }
 
     pub(crate) fn add_cli_to_path(&mut self, cx: &mut Context<Self>) {
-        let (cli_path, is_update) = match &self.cli_path_notice {
-            CliPathNotice::Available { cli_path } => (cli_path.clone(), false),
-            CliPathNotice::Outdated { cli_path, .. } | CliPathNotice::BrokenLink { cli_path } => {
-                (cli_path.clone(), true)
+        let (cli_path, dest_path, is_update) = match &self.cli_path_notice {
+            CliPathNotice::Available { cli_path } => (cli_path.clone(), None, false),
+            CliPathNotice::Outdated {
+                cli_path,
+                dest_path,
+                ..
             }
+            | CliPathNotice::BrokenLink {
+                cli_path,
+                dest_path,
+            } => (cli_path.clone(), dest_path.clone(), true),
             _ => return,
         };
-        match install_cli_to_path(&cli_path, None, is_update) {
+        match install_cli_to_path(&cli_path, dest_path.as_deref(), is_update) {
             Ok((dest, message)) => {
                 self.managed_cli_path = Some(dest.to_string_lossy().into_owned());
                 self.cli_path_notice = if is_update {

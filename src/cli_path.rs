@@ -18,11 +18,13 @@ pub(crate) enum CliPathNotice {
     },
     Outdated {
         cli_path: PathBuf,
+        dest_path: Option<PathBuf>,
         installed_version: String,
         bundled_version: String,
     },
     BrokenLink {
         cli_path: PathBuf,
+        dest_path: Option<PathBuf>,
     },
     Installed {
         message: String,
@@ -35,85 +37,181 @@ pub(crate) enum CliPathNotice {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CliPathDetection {
+    pub(crate) notice: CliPathNotice,
+    pub(crate) updated_managed_path: Option<PathBuf>,
+}
+
+impl CliPathDetection {
+    fn hidden() -> Self {
+        Self {
+            notice: CliPathNotice::Hidden,
+            updated_managed_path: None,
+        }
+    }
+}
+
+trait CliPathEnv {
+    fn is_broken_symlink(&self, path: &Path) -> bool;
+    fn is_file(&self, path: &Path) -> bool;
+    fn same_executable(&self, a: &Path, b: &Path) -> bool;
+    fn query_cli_version(&self, path: &Path) -> Option<String>;
+    fn locate_existing_cli(&self, bundled_cli: &Path) -> ExistingCli;
+    fn install_cli(
+        &self,
+        cli_path: &Path,
+        dest_override: Option<&Path>,
+        prefer_front: bool,
+    ) -> Result<(PathBuf, String), String>;
+}
+
+struct SystemCliPathEnv;
+
+impl CliPathEnv for SystemCliPathEnv {
+    fn is_broken_symlink(&self, path: &Path) -> bool {
+        is_broken_symlink(path)
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn same_executable(&self, a: &Path, b: &Path) -> bool {
+        same_executable(a, b)
+    }
+
+    fn query_cli_version(&self, path: &Path) -> Option<String> {
+        query_cli_version(path)
+    }
+
+    fn locate_existing_cli(&self, bundled_cli: &Path) -> ExistingCli {
+        locate_existing_cli(bundled_cli)
+    }
+
+    fn install_cli(
+        &self,
+        cli_path: &Path,
+        dest_override: Option<&Path>,
+        prefer_front: bool,
+    ) -> Result<(PathBuf, String), String> {
+        install_cli_to_path(cli_path, dest_override, prefer_front)
+    }
+}
+
 pub(crate) fn detect_cli_path_notice(
     dismissed: bool,
     managed_cli_path: Option<&Path>,
-) -> CliPathNotice {
+) -> CliPathDetection {
     let Some(bundled_cli) = find_bundled_cli() else {
-        return CliPathNotice::Hidden;
+        return CliPathDetection::hidden();
     };
+    detect_cli_path_notice_with(
+        bundled_cli,
+        APP_VERSION,
+        dismissed,
+        managed_cli_path,
+        &SystemCliPathEnv,
+    )
+}
 
+fn detect_cli_path_notice_with(
+    bundled_cli: PathBuf,
+    bundled_version: &str,
+    dismissed: bool,
+    managed_cli_path: Option<&Path>,
+    env: &impl CliPathEnv,
+) -> CliPathDetection {
     // 1. If NXtract manages a previously installed CLI, auto-sync it when outdated or broken.
     if let Some(managed) = managed_cli_path {
-        if is_broken_symlink(managed) {
-            return match install_cli_to_path(&bundled_cli, Some(managed), true) {
-                Ok((_, _)) => CliPathNotice::Updated {
-                    message: format!(
-                        "Repaired and updated nxtract-cli to v{APP_VERSION} at {}.",
-                        managed.display()
-                    ),
+        if env.is_broken_symlink(managed) {
+            return match env.install_cli(&bundled_cli, Some(managed), true) {
+                Ok((dest, _)) => CliPathDetection {
+                    notice: CliPathNotice::Updated {
+                        message: format!(
+                            "Repaired and updated nxtract-cli to v{bundled_version} at {}.",
+                            dest.display()
+                        ),
+                    },
+                    updated_managed_path: Some(dest),
                 },
-                Err(_) => CliPathNotice::BrokenLink {
-                    cli_path: bundled_cli,
+                Err(_) => CliPathDetection {
+                    notice: CliPathNotice::BrokenLink {
+                        cli_path: bundled_cli,
+                        dest_path: Some(managed.to_path_buf()),
+                    },
+                    updated_managed_path: None,
                 },
             };
         }
 
-        if managed.is_file() {
-            if !same_executable(managed, &bundled_cli)
-                && let Some(installed_ver) = query_cli_version(managed)
-                && is_older_version(&installed_ver, APP_VERSION)
+        if env.is_file(managed) {
+            if !env.same_executable(managed, &bundled_cli)
+                && let Some(installed_ver) = env.query_cli_version(managed)
+                && is_older_version(&installed_ver, bundled_version)
             {
-                return match install_cli_to_path(&bundled_cli, Some(managed), true) {
-                    Ok((_, _)) => CliPathNotice::Updated {
-                        message: format!(
-                            "Updated nxtract-cli from v{installed_ver} to v{APP_VERSION} at {}.",
-                            managed.display()
-                        ),
+                return match env.install_cli(&bundled_cli, Some(managed), true) {
+                    Ok((dest, _)) => CliPathDetection {
+                        notice: CliPathNotice::Updated {
+                            message: format!(
+                                "Updated nxtract-cli from v{installed_ver} to v{bundled_version} at {}.",
+                                dest.display()
+                            ),
+                        },
+                        updated_managed_path: Some(dest),
                     },
-                    Err(_) => CliPathNotice::Outdated {
-                        cli_path: bundled_cli,
-                        installed_version: installed_ver,
-                        bundled_version: APP_VERSION.to_string(),
+                    Err(_) => CliPathDetection {
+                        notice: CliPathNotice::Outdated {
+                            cli_path: bundled_cli,
+                            dest_path: Some(managed.to_path_buf()),
+                            installed_version: installed_ver,
+                            bundled_version: bundled_version.to_string(),
+                        },
+                        updated_managed_path: None,
                     },
                 };
             }
-            return CliPathNotice::Hidden;
+            return CliPathDetection::hidden();
         }
     }
 
     // 2. Otherwise inspect whatever nxtract-cli is currently on PATH (or ~/.local/bin).
-    match locate_existing_cli(&bundled_cli) {
+    match env.locate_existing_cli(&bundled_cli) {
         ExistingCli::Found(installed_cli) => {
-            if same_executable(&installed_cli, &bundled_cli) {
-                return CliPathNotice::Hidden;
+            if env.same_executable(&installed_cli, &bundled_cli) {
+                return CliPathDetection::hidden();
             }
-            if let Some(installed_ver) = query_cli_version(&installed_cli)
-                && is_older_version(&installed_ver, APP_VERSION)
+            if let Some(installed_ver) = env.query_cli_version(&installed_cli)
+                && is_older_version(&installed_ver, bundled_version)
             {
-                return CliPathNotice::Outdated {
-                    cli_path: bundled_cli,
-                    installed_version: installed_ver,
-                    bundled_version: APP_VERSION.to_string(),
+                return CliPathDetection {
+                    notice: CliPathNotice::Outdated {
+                        cli_path: bundled_cli,
+                        dest_path: Some(installed_cli),
+                        installed_version: installed_ver,
+                        bundled_version: bundled_version.to_string(),
+                    },
+                    updated_managed_path: None,
                 };
             }
-            CliPathNotice::Hidden
+            CliPathDetection::hidden()
         }
-        ExistingCli::BrokenSymlink => {
-            if dismissed {
-                CliPathNotice::Hidden
-            } else {
-                CliPathNotice::BrokenLink {
-                    cli_path: bundled_cli,
-                }
-            }
-        }
+        ExistingCli::BrokenSymlink(broken_path) => CliPathDetection {
+            notice: CliPathNotice::BrokenLink {
+                cli_path: bundled_cli,
+                dest_path: Some(broken_path),
+            },
+            updated_managed_path: None,
+        },
         ExistingCli::NotFound => {
             if dismissed {
-                CliPathNotice::Hidden
+                CliPathDetection::hidden()
             } else {
-                CliPathNotice::Available {
-                    cli_path: bundled_cli,
+                CliPathDetection {
+                    notice: CliPathNotice::Available {
+                        cli_path: bundled_cli,
+                    },
+                    updated_managed_path: None,
                 }
             }
         }
@@ -123,7 +221,7 @@ pub(crate) fn detect_cli_path_notice(
 #[derive(Debug, PartialEq, Eq)]
 enum ExistingCli {
     Found(PathBuf),
-    BrokenSymlink,
+    BrokenSymlink(PathBuf),
     NotFound,
 }
 
@@ -160,27 +258,28 @@ fn find_cli_in_path_var(path_var: &OsStr, bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_broken_cli_in_path_var(path_var: &OsStr, bin_name: &str) -> bool {
+fn find_broken_cli_in_path_var(path_var: &OsStr, bin_name: &str) -> Option<PathBuf> {
     for dir in env::split_paths(path_var) {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        if is_broken_symlink(&dir.join(bin_name)) {
-            return true;
+        let candidate = dir.join(bin_name);
+        if is_broken_symlink(&candidate) {
+            return Some(candidate);
         }
     }
-    false
+    None
 }
 
 fn locate_existing_cli(bundled_cli: &Path) -> ExistingCli {
-    let mut saw_broken = false;
+    let mut broken_path: Option<PathBuf> = None;
 
     if let Some(path_var) = env::var_os("PATH") {
         if let Some(found) = find_cli_in_path_var(&path_var, CLI_BIN_NAME) {
             return ExistingCli::Found(found);
         }
-        if find_broken_cli_in_path_var(&path_var, CLI_BIN_NAME) {
-            saw_broken = true;
+        if broken_path.is_none() {
+            broken_path = find_broken_cli_in_path_var(&path_var, CLI_BIN_NAME);
         }
     }
 
@@ -206,16 +305,15 @@ fn locate_existing_cli(bundled_cli: &Path) -> ExistingCli {
             if local_bin.is_file() {
                 return ExistingCli::Found(local_bin);
             }
-            if is_broken_symlink(&local_bin) {
-                saw_broken = true;
+            if broken_path.is_none() && is_broken_symlink(&local_bin) {
+                broken_path = Some(local_bin);
             }
         }
     }
 
-    if saw_broken {
-        ExistingCli::BrokenSymlink
-    } else {
-        ExistingCli::NotFound
+    match broken_path {
+        Some(path) => ExistingCli::BrokenSymlink(path),
+        None => ExistingCli::NotFound,
     }
 }
 
@@ -781,5 +879,259 @@ mod tests {
         unix_impl::install_to_dest(&src_v2, &dest, false).unwrap();
         assert!(!is_broken_symlink(&dest));
         assert_eq!(std::fs::read_link(&dest).unwrap(), src_v2);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_find_broken_cli_in_path_var_returns_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let broken = dir_b.join(CLI_BIN_NAME);
+        std::os::unix::fs::symlink(tmp.path().join("missing-target"), &broken).unwrap();
+
+        let joined = env::join_paths([&dir_a, &dir_b]).unwrap();
+        assert_eq!(
+            find_broken_cli_in_path_var(&joined, CLI_BIN_NAME),
+            Some(broken)
+        );
+    }
+
+    struct MockCliPathEnv {
+        broken_links: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+        versions: Vec<(PathBuf, String)>,
+        existing: ExistingCli,
+        install_result: Result<(PathBuf, String), String>,
+    }
+
+    impl CliPathEnv for MockCliPathEnv {
+        fn is_broken_symlink(&self, path: &Path) -> bool {
+            self.broken_links.iter().any(|p| p == path)
+        }
+
+        fn is_file(&self, path: &Path) -> bool {
+            self.files.iter().any(|p| p == path)
+        }
+
+        fn same_executable(&self, a: &Path, b: &Path) -> bool {
+            a == b
+        }
+
+        fn query_cli_version(&self, path: &Path) -> Option<String> {
+            self.versions
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, v)| v.clone())
+        }
+
+        fn locate_existing_cli(&self, _bundled_cli: &Path) -> ExistingCli {
+            match &self.existing {
+                ExistingCli::Found(p) => ExistingCli::Found(p.clone()),
+                ExistingCli::BrokenSymlink(p) => ExistingCli::BrokenSymlink(p.clone()),
+                ExistingCli::NotFound => ExistingCli::NotFound,
+            }
+        }
+
+        fn install_cli(
+            &self,
+            _cli_path: &Path,
+            _dest_override: Option<&Path>,
+            _prefer_front: bool,
+        ) -> Result<(PathBuf, String), String> {
+            self.install_result.clone()
+        }
+    }
+
+    #[test]
+    fn test_managed_outdated_auto_sync_returns_new_dest() {
+        let old_managed = PathBuf::from(r"C:\old\nxtract-cli.exe");
+        let new_bundled = PathBuf::from(r"C:\new\nxtract-cli.exe");
+        let env = MockCliPathEnv {
+            broken_links: vec![],
+            files: vec![old_managed.clone()],
+            versions: vec![(old_managed.clone(), "0.1.0".to_string())],
+            existing: ExistingCli::NotFound,
+            install_result: Ok((new_bundled.clone(), "Updated user PATH.".to_string())),
+        };
+
+        let result = detect_cli_path_notice_with(
+            new_bundled.clone(),
+            "0.2.0",
+            false,
+            Some(&old_managed),
+            &env,
+        );
+
+        assert_eq!(result.updated_managed_path, Some(new_bundled.clone()));
+        assert_eq!(
+            result.notice,
+            CliPathNotice::Updated {
+                message: format!(
+                    "Updated nxtract-cli from v0.1.0 to v0.2.0 at {}.",
+                    new_bundled.display()
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn test_managed_outdated_auto_sync_failure_preserves_dest_path() {
+        let managed = PathBuf::from("/usr/local/bin/nxtract-cli");
+        let bundled = PathBuf::from("/opt/nxtract/nxtract-cli");
+        let env = MockCliPathEnv {
+            broken_links: vec![],
+            files: vec![managed.clone()],
+            versions: vec![(managed.clone(), "0.1.0".to_string())],
+            existing: ExistingCli::NotFound,
+            install_result: Err("permission denied".to_string()),
+        };
+
+        let result = detect_cli_path_notice_with(
+            bundled.clone(),
+            "0.2.0",
+            true,
+            Some(&managed),
+            &env,
+        );
+
+        assert_eq!(result.updated_managed_path, None);
+        assert_eq!(
+            result.notice,
+            CliPathNotice::Outdated {
+                cli_path: bundled,
+                dest_path: Some(managed),
+                installed_version: "0.1.0".to_string(),
+                bundled_version: "0.2.0".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_managed_broken_symlink_auto_repair_and_failure() {
+        let managed = PathBuf::from("/usr/local/bin/nxtract-cli");
+        let bundled = PathBuf::from("/opt/nxtract/nxtract-cli");
+        let repaired_dest = PathBuf::from("/custom/bin/nxtract-cli");
+
+        let ok_env = MockCliPathEnv {
+            broken_links: vec![managed.clone()],
+            files: vec![],
+            versions: vec![],
+            existing: ExistingCli::NotFound,
+            install_result: Ok((repaired_dest.clone(), "ok".to_string())),
+        };
+        let ok_result = detect_cli_path_notice_with(
+            bundled.clone(),
+            "0.2.0",
+            false,
+            Some(&managed),
+            &ok_env,
+        );
+        assert_eq!(ok_result.updated_managed_path, Some(repaired_dest.clone()));
+        assert_eq!(
+            ok_result.notice,
+            CliPathNotice::Updated {
+                message: format!(
+                    "Repaired and updated nxtract-cli to v0.2.0 at {}.",
+                    repaired_dest.display()
+                ),
+            }
+        );
+
+        let err_env = MockCliPathEnv {
+            broken_links: vec![managed.clone()],
+            files: vec![],
+            versions: vec![],
+            existing: ExistingCli::NotFound,
+            install_result: Err("permission denied".to_string()),
+        };
+        let err_result = detect_cli_path_notice_with(
+            bundled.clone(),
+            "0.2.0",
+            true,
+            Some(&managed),
+            &err_env,
+        );
+        assert_eq!(err_result.updated_managed_path, None);
+        assert_eq!(
+            err_result.notice,
+            CliPathNotice::BrokenLink {
+                cli_path: bundled,
+                dest_path: Some(managed),
+            }
+        );
+    }
+
+    #[test]
+    fn test_non_managed_outdated_and_broken_link_carry_dest_and_ignore_dismissed() {
+        let bundled = PathBuf::from("/opt/nxtract/nxtract-cli");
+        let existing_bin = PathBuf::from("/usr/local/bin/nxtract-cli");
+
+        let outdated_env = MockCliPathEnv {
+            broken_links: vec![],
+            files: vec![],
+            versions: vec![(existing_bin.clone(), "0.1.0".to_string())],
+            existing: ExistingCli::Found(existing_bin.clone()),
+            install_result: Err("unused".to_string()),
+        };
+        let outdated = detect_cli_path_notice_with(
+            bundled.clone(),
+            "0.2.0",
+            true,
+            None,
+            &outdated_env,
+        );
+        assert_eq!(
+            outdated.notice,
+            CliPathNotice::Outdated {
+                cli_path: bundled.clone(),
+                dest_path: Some(existing_bin.clone()),
+                installed_version: "0.1.0".to_string(),
+                bundled_version: "0.2.0".to_string(),
+            }
+        );
+
+        let broken_env = MockCliPathEnv {
+            broken_links: vec![],
+            files: vec![],
+            versions: vec![],
+            existing: ExistingCli::BrokenSymlink(existing_bin.clone()),
+            install_result: Err("unused".to_string()),
+        };
+        let broken = detect_cli_path_notice_with(
+            bundled.clone(),
+            "0.2.0",
+            true,
+            None,
+            &broken_env,
+        );
+        assert_eq!(
+            broken.notice,
+            CliPathNotice::BrokenLink {
+                cli_path: bundled.clone(),
+                dest_path: Some(existing_bin),
+            }
+        );
+
+        let not_found_env = MockCliPathEnv {
+            broken_links: vec![],
+            files: vec![],
+            versions: vec![],
+            existing: ExistingCli::NotFound,
+            install_result: Err("unused".to_string()),
+        };
+        assert_eq!(
+            detect_cli_path_notice_with(bundled.clone(), "0.2.0", true, None, &not_found_env)
+                .notice,
+            CliPathNotice::Hidden
+        );
+        assert_eq!(
+            detect_cli_path_notice_with(bundled.clone(), "0.2.0", false, None, &not_found_env)
+                .notice,
+            CliPathNotice::Available { cli_path: bundled }
+        );
     }
 }
