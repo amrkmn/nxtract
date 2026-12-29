@@ -58,6 +58,8 @@ pub struct AppConfig {
     pub last_inputs: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub cli_path_notice_dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_cli_path: Option<String>,
 }
 
 /// Returns the active config.json path:
@@ -134,6 +136,7 @@ mod tests {
             last_output: Some("/home/user/Games/Out".to_string()),
             last_inputs: vec!["/home/user/Games/base.nsp".to_string()],
             cli_path_notice_dismissed: true,
+            managed_cli_path: Some("/home/user/.local/bin/nxtract-cli".to_string()),
         };
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
