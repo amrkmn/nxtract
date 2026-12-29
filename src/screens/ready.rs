@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use nxtract_core::extractor::{InputBatchKind, ResumeStatus, classify_inputs, expand_user_path};
 
+use crate::cli_path::CliPathNotice;
 use crate::components::{build_file_tooltip, build_path_tooltip};
 use crate::ui::{
     ICON_ALERT, ICON_CHECK, ICON_CLIPBOARD, ICON_DOWNLOAD, ICON_FILE, ICON_INFO, ICON_PLUS, ICON_X,
@@ -279,6 +280,9 @@ impl UnpackerApp {
             output_raw
         );
 
+        let show_cli_notice = self.cli_path_notice != CliPathNotice::Hidden;
+        let cli_notice_state = self.cli_path_notice.clone();
+
         v_flex()
             .w_full()
             .min_h_full()
@@ -289,6 +293,112 @@ impl UnpackerApp {
             .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
                 "Merge a base game, its updates and DLC into one folder. The newest update wins.",
             ))
+            // Inline CLI PATH notice bar (shown when bundled nxtract-cli isn't on PATH)
+            .when(show_cli_notice, |el| {
+                let (icon, icon_color, title, detail, show_add_btn) = match cli_notice_state {
+                    CliPathNotice::Available { .. } => (
+                        ICON_INFO,
+                        pal.progress,
+                        "Add nxtract-cli to PATH?",
+                        "Run nxtract-cli from any terminal for headless extraction and inspection."
+                            .to_string(),
+                        true,
+                    ),
+                    CliPathNotice::Installed { message } => (
+                        ICON_CHECK,
+                        pal.success,
+                        "nxtract-cli added to PATH",
+                        message,
+                        false,
+                    ),
+                    CliPathNotice::Error { message } => (
+                        ICON_ALERT,
+                        pal.warn,
+                        "Could not add nxtract-cli to PATH",
+                        message,
+                        false,
+                    ),
+                    CliPathNotice::Hidden => unreachable!(),
+                };
+
+                el.child(
+                    h_flex()
+                        .id("cli-path-notice")
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(pal.chrome_bg)
+                        .border_1()
+                        .border_color(pal.input_border)
+                        .child(icon_svg(icon, 16.0, icon_color))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_semibold()
+                                        .text_color(pal.text)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .truncate()
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cli-notice-dismiss-btn")
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(pal.btn_bg)
+                                .border_1()
+                                .border_color(pal.input_border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_medium()
+                                .text_color(pal.text_secondary)
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.btn_hover).text_color(pal.text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_cli_path_notice(cx);
+                                }))
+                                .child("Dismiss"),
+                        )
+                        .when(show_add_btn, |row| {
+                            row.child(
+                                div()
+                                    .id("cli-notice-install-btn")
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_semibold()
+                                    .text_color(pal.accent_fg)
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.accent_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_cli_to_path(cx);
+                                    }))
+                                    .child("Add to PATH"),
+                            )
+                        }),
+                )
+            })
             // Inline resume banner (shown when a previous session was restored on startup)
             .when(show_banner, |el| {
                 el.child(

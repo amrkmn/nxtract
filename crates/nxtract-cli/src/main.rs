@@ -70,18 +70,13 @@ enum CliCommand {
 
 fn print_help() {
     println!(
-        "{APP_NAME} {APP_VERSION}
-Desktop app and headless CLI for Nintendo Switch packages.
+        "{APP_NAME} CLI {APP_VERSION}
+Headless CLI for extracting and inspecting Nintendo Switch packages.
 
 USAGE:
-    nxtract                       Launch the desktop GUI
-    nxtract gui                   Launch the desktop GUI
-    nxtract <COMMAND> [OPTIONS]   Run a headless CLI command
+    nxtract-cli <COMMAND> [OPTIONS]
 
 COMMANDS:
-    gui
-        Launch the desktop GUI.
-
     extract <INPUT>... -o <OUTPUT>
         Extract supported Switch package files.
         Options:
@@ -129,7 +124,7 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "extract" => parse_extract(&args[1..]),
         "verify" => parse_verify(&args[1..]),
         other => Err(format!(
-            "Unknown command: {other}\nRun `nxtract --help` for usage."
+            "Unknown command: {other}\nRun `nxtract-cli --help` for usage."
         )),
     }
 }
@@ -1202,7 +1197,7 @@ fn execute(args: &[String]) -> Result<(), String> {
     }
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
+fn run(args: &[String]) -> ExitCode {
     match execute(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -1210,6 +1205,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run(&args)
 }
 
 #[cfg(test)]
@@ -1314,7 +1314,7 @@ mod tests {
 
         let err = parse_args(&s(&["not-a-command"])).unwrap_err();
         assert!(err.contains("Unknown command: not-a-command"));
-        assert!(err.contains("nxtract --help"));
+        assert!(err.contains("nxtract-cli --help"));
     }
 
     #[test]

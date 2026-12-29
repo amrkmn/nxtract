@@ -1,0 +1,15 @@
+[package]
+name = "nxtract-cli"
+version.workspace = true
+edition.workspace = true
+description = "Headless CLI to extract and inspect Nintendo Switch packages."
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+indicatif = "0.17"
+nxtract-core = { path = "../nxtract-core" }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

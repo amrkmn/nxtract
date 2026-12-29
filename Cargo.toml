@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/nxtract-core"]
+members = [".", "crates/nxtract-core", "crates/nxtract-cli"]
 resolver = "2"
 
 [workspace.package]
@@ -12,17 +12,16 @@ repository = "https://github.com/amrkmn/nxtract"
 name = "nxtract"
 version.workspace = true
 edition.workspace = true
-description = "Cross-platform GPUI desktop app and CLI to extract RomFS and ExeFS from Nintendo Switch packages."
+description = "Cross-platform GPUI desktop app to extract RomFS and ExeFS from Nintendo Switch packages."
 license.workspace = true
 repository.workspace = true
+default-run = "nxtract"
 
 [dependencies]
 dirs = "6"
 gpui-kit = "1.0"
-indicatif = "0.17"
 nxtract-core = { path = "crates/nxtract-core" }
 serde_json = "1"
-sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

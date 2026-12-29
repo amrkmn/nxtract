@@ -38,6 +38,10 @@ where
     })
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -52,6 +56,8 @@ pub struct AppConfig {
     pub last_output: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cli_path_notice_dismissed: bool,
 }
 
 /// Returns the active config.json path:
@@ -127,6 +133,7 @@ mod tests {
             theme: Some(ThemePref::Dark),
             last_output: Some("/home/user/Games/Out".to_string()),
             last_inputs: vec!["/home/user/Games/base.nsp".to_string()],
+            cli_path_notice_dismissed: true,
         };
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
