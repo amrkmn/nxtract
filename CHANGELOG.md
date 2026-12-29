@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Split the headless CLI into a standalone `nxtract-cli` workspace crate and binary (`crates/nxtract-cli`) with a native Windows console subsystem, resolving Scoop shim and terminal exit/piping issues while keeping `nxtract` as a pure desktop GUI binary.
+- Added a dismissible in-app notice bar on the Ready screen to add the bundled `nxtract-cli` to `PATH` across Windows (`HKCU\Environment\Path`), macOS (`/usr/local/bin` or `~/.local/bin`), and Linux (`~/.local/bin`, with AppImage copy support).
+- Bundled `nxtract-cli` alongside `nxtract` in Windows `.zip`, macOS/Linux `.tar.gz`, and Linux `.AppImage` release packages.
+- Added Windows Inno Setup installers (`nxtract-windows-x86_64-setup.exe` and `nxtract-windows-aarch64-setup.exe`) with an optional *"Add nxtract-cli to PATH"* task.
+
 ## 0.1.1
 
 - Fixed NUP package metadata bounds validation to allow per-package TLV metadata stored between the TOC and `blob_offset`.
