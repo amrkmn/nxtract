@@ -245,6 +245,20 @@ impl<R: Read + Seek> Pfs0<R> {
         out_dir: &Path,
         cancelled: &AtomicBool,
     ) -> Result<(usize, u64), String> {
+        self.extract_all_with_callback(out_dir, cancelled, &mut |_, _, _, _| {})
+    }
+
+    /// Stream all files in this `Pfs0` container into `out_dir`, invoking `on_file`
+    /// after each file completes with `(name, file_size, completed_files, completed_bytes)`.
+    pub fn extract_all_with_callback<F>(
+        &mut self,
+        out_dir: &Path,
+        cancelled: &AtomicBool,
+        on_file: &mut F,
+    ) -> Result<(usize, u64), String>
+    where
+        F: FnMut(&str, u64, usize, u64),
+    {
         fs::create_dir_all(out_dir)
             .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
         let mut total_bytes = 0u64;
@@ -279,6 +293,7 @@ impl<R: Read + Seek> Pfs0<R> {
             writer
                 .flush()
                 .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+            on_file(&entry.name, entry.size, i + 1, total_bytes);
         }
         Ok((count, total_bytes))
     }
@@ -484,6 +499,20 @@ impl<R: Read + Seek> Hfs0<R> {
         out_dir: &Path,
         cancelled: &AtomicBool,
     ) -> Result<(usize, u64), String> {
+        self.extract_all_with_callback(out_dir, cancelled, &mut |_, _, _, _| {})
+    }
+
+    /// Stream all files in this `Pfs0` container into `out_dir`, invoking `on_file`
+    /// after each file completes with `(name, file_size, completed_files, completed_bytes)`.
+    pub fn extract_all_with_callback<F>(
+        &mut self,
+        out_dir: &Path,
+        cancelled: &AtomicBool,
+        on_file: &mut F,
+    ) -> Result<(usize, u64), String>
+    where
+        F: FnMut(&str, u64, usize, u64),
+    {
         fs::create_dir_all(out_dir)
             .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
         let mut total_bytes = 0u64;
@@ -518,6 +547,7 @@ impl<R: Read + Seek> Hfs0<R> {
             writer
                 .flush()
                 .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+            on_file(&entry.name, entry.size, i + 1, total_bytes);
         }
         Ok((count, total_bytes))
     }

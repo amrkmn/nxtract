@@ -14,6 +14,7 @@ personalized-tickets = ["dep:rsa"]
 aes = "0.8"
 ctr = "0.9"
 dirs = "6"
+flate2 = "1"
 hmac = "0.12"
 lz4_flex = "0.11"
 rsa = { version = "0.9", optional = true }
