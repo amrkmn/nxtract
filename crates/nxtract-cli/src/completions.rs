@@ -30,7 +30,18 @@ impl Shell {
     }
 }
 
-const BASH_COMPLETION: &str = r#"_nxtract_cli_completions() {
+const BASH_COMPLETION: &str = r#"_nxtract_cli_complete_paths() {
+    local mode="$1"
+    local cur="$2"
+    local line
+    COMPREPLY=()
+    compopt -o filenames 2>/dev/null || true
+    while IFS= read -r line; do
+        COMPREPLY+=("${line}")
+    done < <(compgen "${mode}" -- "${cur}")
+}
+
+_nxtract_cli_completions() {
     local cur prev cmd
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
@@ -47,8 +58,7 @@ const BASH_COMPLETION: &str = r#"_nxtract_cli_completions() {
         extract)
             case "${prev}" in
                 -o|--output)
-                    compopt -o filenames 2>/dev/null
-                    COMPREPLY=( $(compgen -d -- "${cur}") )
+                    _nxtract_cli_complete_paths -d "${cur}"
                     return 0
                     ;;
                 --partition)
@@ -56,35 +66,30 @@ const BASH_COMPLETION: &str = r#"_nxtract_cli_completions() {
                     return 0
                     ;;
                 --keys)
-                    compopt -o filenames 2>/dev/null
-                    COMPREPLY=( $(compgen -f -- "${cur}") )
+                    _nxtract_cli_complete_paths -f "${cur}"
                     return 0
                     ;;
             esac
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "-o --output --partition --keys --no-verify -q --quiet -h --help" -- "${cur}") )
             else
-                compopt -o filenames 2>/dev/null
-                COMPREPLY=( $(compgen -f -- "${cur}") )
+                _nxtract_cli_complete_paths -f "${cur}"
             fi
             ;;
         inspect)
             if [[ "${prev}" == "--keys" ]]; then
-                compopt -o filenames 2>/dev/null
-                COMPREPLY=( $(compgen -f -- "${cur}") )
+                _nxtract_cli_complete_paths -f "${cur}"
                 return 0
             fi
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--keys -h --help" -- "${cur}") )
             else
-                compopt -o filenames 2>/dev/null
-                COMPREPLY=( $(compgen -f -- "${cur}") )
+                _nxtract_cli_complete_paths -f "${cur}"
             fi
             ;;
         detect)
             if [[ "${prev}" == "--keys" ]]; then
-                compopt -o filenames 2>/dev/null
-                COMPREPLY=( $(compgen -f -- "${cur}") )
+                _nxtract_cli_complete_paths -f "${cur}"
                 return 0
             fi
             if [[ "${cur}" == -* ]]; then
@@ -101,11 +106,10 @@ const BASH_COMPLETION: &str = r#"_nxtract_cli_completions() {
                         ((pos++))
                     fi
                 done
-                compopt -o filenames 2>/dev/null
                 if [[ ${pos} -eq 0 ]]; then
-                    COMPREPLY=( $(compgen -d -- "${cur}") )
+                    _nxtract_cli_complete_paths -d "${cur}"
                 else
-                    COMPREPLY=( $(compgen -f -- "${cur}") )
+                    _nxtract_cli_complete_paths -f "${cur}"
                 fi
             fi
             ;;
@@ -113,8 +117,7 @@ const BASH_COMPLETION: &str = r#"_nxtract_cli_completions() {
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--ignore-meta -h --help" -- "${cur}") )
             else
-                compopt -o filenames 2>/dev/null
-                COMPREPLY=( $(compgen -d -- "${cur}") )
+                _nxtract_cli_complete_paths -d "${cur}"
             fi
             ;;
         completions)
