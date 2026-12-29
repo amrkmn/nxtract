@@ -81,8 +81,8 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --release
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binaries
+        run: cargo build --workspace --release
 
       - name: Package AppImage (Linux)
         if: runner.os == 'Linux'

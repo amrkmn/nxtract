@@ -22,6 +22,7 @@ mkdir -p \
   AppDir/usr/share/licenses/nxtract/licenses
 
 cp "target/release/${BIN_NAME}" AppDir/usr/bin/
+cp "target/release/nxtract-cli" AppDir/usr/bin/
 cp LICENSE AppDir/usr/share/licenses/nxtract/
 cp licenses/* AppDir/usr/share/licenses/nxtract/licenses/
 cp assets/linux/nxtract.desktop AppDir/nxtract.desktop

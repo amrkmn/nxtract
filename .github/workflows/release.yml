@@ -79,8 +79,8 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --release
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binaries
+        run: cargo build --workspace --release
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
@@ -97,12 +97,28 @@ jobs:
         shell: pwsh
         run: .github/scripts/package-windows.ps1 -Tag $env:GITHUB_REF_NAME -Target "${{ matrix.target }}" -BinName "${{ matrix.bin }}"
 
+      - name: Install Inno Setup (Windows, if missing)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/package-windows-installer.ps1 -Tag $env:GITHUB_REF_NAME -Target "${{ matrix.target }}"
+
       - name: Upload packaged archive
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: |
             dist/*.${{ matrix.ext }}
+            dist/*-setup.exe
             dist/*.AppImage
             dist/*.AppImage.zsync
 
