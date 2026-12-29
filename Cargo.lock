@@ -4563,6 +4563,7 @@ dependencies = [
  "aes 0.8.4",
  "ctr",
  "dirs 6.0.0",
+ "flate2",
  "hmac 0.12.1",
  "lz4_flex",
  "rsa",

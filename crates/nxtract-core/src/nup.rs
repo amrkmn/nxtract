@@ -211,6 +211,7 @@ impl NupContainer {
             return Err(format!("Unsupported NUP v1 superblock flags: 0x{flags:X}"));
         }
 
+        let toc_end = toc_offset + toc_size;
         let toc_len = usize::try_from(toc_size)
             .map_err(|_| "NUP TOC size exceeds addressable memory.".to_string())?;
         let mut toc = vec![0u8; toc_len];
@@ -328,7 +329,7 @@ impl NupContainer {
                         "Package {i} metadata size (0x{meta_size:X}) exceeds maximum allowed size."
                     ));
                 }
-                if meta_offset < blob_offset
+                if meta_offset < toc_end
                     || meta_offset > file_size
                     || (meta_size as u64) > file_size - meta_offset
                 {
@@ -1367,7 +1368,7 @@ fn read_pool_string(pool: &[u8], offset: usize, len: usize) -> Result<String, St
         .map_err(|e| format!("invalid UTF-8 string in TOC: {e}"))
 }
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
     const GIB: f64 = MIB * 1024.0;
@@ -2306,5 +2307,65 @@ mod tests {
         assert_eq!(complete_events[0].completed, 2);
         assert_eq!(complete_events[0].total, Some(2));
         assert_eq!(logs.iter().filter(|l| l.starts_with("Done.")).count(), 1);
+    }
+
+    #[test]
+    fn test_metadata_between_toc_and_blob_offset() {
+        let tmp = TempDir::new().unwrap();
+        // Start from a valid NUP with metadata, then relocate metadata between TOC and blob_offset
+        // (matching real-world NUP archives where package TLVs precede the 16-byte-aligned blob region).
+        let mut bytes = build_nup_bytes(&[TestPkgSpec {
+            title_id: 0x0400_A3A0_1EE4_C000,
+            version: 0,
+            kind: 0,
+            flags: 0,
+            title_name: Some("Pokemon Pokopia".to_string()),
+            display_version: Some("2.0.1".to_string()),
+            root: TestDirSpec {
+                name: String::new(),
+                children: vec![TestNodeSpec::File {
+                    name: "main".to_string(),
+                    data: b"payload".to_vec(),
+                    zstd: false,
+                }],
+            },
+        }]);
+
+        let toc_offset = read_u64_le(&bytes, 0x08) as usize;
+        let toc_size = read_u64_le(&bytes, 0x10) as usize;
+        let pkg_rec_off = toc_offset + TOC_HEADER_SIZE;
+        let file_rec_off = pkg_rec_off + PACKAGE_RECORD_SIZE + DIR_RECORD_SIZE;
+        let old_meta_off = read_u64_le(&bytes, pkg_rec_off + 0x20);
+        let old_file_off = read_u64_le(&bytes, file_rec_off + 0x10);
+
+        // Move blob_offset forward to the first file extent so metadata sits in [toc_end .. blob_offset).
+        assert!(old_meta_off >= (toc_offset + toc_size) as u64);
+        assert!(old_file_off > old_meta_off);
+        bytes[0x38..0x40].copy_from_slice(&old_file_off.to_le_bytes());
+
+        let p = write_nup(&tmp, "meta_before_blob.nup", &bytes);
+        let container = NupContainer::open(&p).unwrap();
+        assert_eq!(
+            container.packages()[0].metadata.title_name.as_deref(),
+            Some("Pokemon Pokopia")
+        );
+        assert_eq!(
+            container.packages()[0].metadata.display_version.as_deref(),
+            Some("2.0.1")
+        );
+
+        // Metadata overlapping the TOC must still be rejected.
+        let mut bad_overlap = bytes.clone();
+        let bad_off = (toc_offset + toc_size - 4) as u64;
+        bad_overlap[pkg_rec_off + 0x20..pkg_rec_off + 0x28].copy_from_slice(&bad_off.to_le_bytes());
+        let new_hash: [u8; 32] =
+            Sha256::digest(&bad_overlap[toc_offset..toc_offset + toc_size]).into();
+        bad_overlap[0x18..0x38].copy_from_slice(&new_hash);
+        let p_bad = write_nup(&tmp, "meta_overlaps_toc.nup", &bad_overlap);
+        assert!(
+            NupContainer::open(&p_bad)
+                .unwrap_err()
+                .contains("metadata range out of bounds")
+        );
     }
 }

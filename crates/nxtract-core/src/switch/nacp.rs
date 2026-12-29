@@ -1,9 +1,15 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 
 pub const NACP_SIZE: usize = 0x4000;
 const LANG_COUNT: usize = 16;
 const LANG_ENTRY_SIZE: usize = 0x300;
+const TITLES_DATA_FORMAT_OFFSET: usize = 0x3215;
+const TITLES_SECTION_SIZE: usize = 0x3000;
+const MAX_DECOMPRESSED_TITLES_SIZE: usize = 32 * LANG_ENTRY_SIZE;
 
 pub const NACP_LANGUAGES: [&str; LANG_COUNT] = [
     "AmericanEnglish",
@@ -50,6 +56,47 @@ fn read_nul_utf8(slice: &[u8]) -> String {
     String::from_utf8_lossy(&slice[..end]).trim().to_string()
 }
 
+fn parse_title_entries(buf: &[u8]) -> Vec<NacpTitle> {
+    let mut titles = Vec::new();
+    for (i, &lang) in NACP_LANGUAGES.iter().enumerate() {
+        let base = i * LANG_ENTRY_SIZE;
+        if base + LANG_ENTRY_SIZE > buf.len() {
+            break;
+        }
+        let name = read_nul_utf8(&buf[base..base + 0x200]);
+        let publisher = read_nul_utf8(&buf[base + 0x200..base + 0x300]);
+        if !name.is_empty() || !publisher.is_empty() {
+            titles.push(NacpTitle {
+                language: lang,
+                name,
+                publisher,
+            });
+        }
+    }
+    titles
+}
+
+fn decompress_format1_titles(section: &[u8]) -> Option<Vec<u8>> {
+    if section.len() < 2 {
+        return None;
+    }
+    let data_size = u16::from_le_bytes(section[0..2].try_into().ok()?) as usize;
+    let payload = section.get(2..2 + data_size)?;
+
+    let mut out = Vec::new();
+    let mut raw = DeflateDecoder::new(payload).take(MAX_DECOMPRESSED_TITLES_SIZE as u64);
+    if raw.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(out);
+    }
+
+    out.clear();
+    let mut zlib = ZlibDecoder::new(payload).take(MAX_DECOMPRESSED_TITLES_SIZE as u64);
+    if zlib.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(out);
+    }
+    None
+}
+
 impl Nacp {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
         if data.len() < NACP_SIZE {
@@ -59,19 +106,14 @@ impl Nacp {
             ));
         }
 
-        let mut titles = Vec::new();
-        for (i, &lang) in NACP_LANGUAGES.iter().enumerate() {
-            let base = i * LANG_ENTRY_SIZE;
-            let name = read_nul_utf8(&data[base..base + 0x200]);
-            let publisher = read_nul_utf8(&data[base + 0x200..base + 0x300]);
-            if !name.is_empty() || !publisher.is_empty() {
-                titles.push(NacpTitle {
-                    language: lang,
-                    name,
-                    publisher,
-                });
-            }
-        }
+        let titles_data_format = data[TITLES_DATA_FORMAT_OFFSET];
+        let titles = match titles_data_format {
+            0 => parse_title_entries(&data[..TITLES_SECTION_SIZE]),
+            1 => decompress_format1_titles(&data[..TITLES_SECTION_SIZE])
+                .map(|buf| parse_title_entries(&buf))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
 
         let supported_language_flag = u32::from_le_bytes(data[0x302C..0x3030].try_into().unwrap());
         let display_version = read_nul_utf8(&data[0x3060..0x3070]);
@@ -138,5 +180,35 @@ mod tests {
         assert_eq!(nacp.display_version, "1.2.3");
         assert_eq!(nacp.save_data_owner_id, 0x0100_0000_0001_0000);
         assert_eq!(nacp.titles.len(), 2);
+    }
+
+    #[test]
+    fn test_nacp_parse_format1_compressed_titles() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let mut uncompressed = vec![0u8; LANG_COUNT * LANG_ENTRY_SIZE];
+        let title = b"The Legend of Zelda: Breath of the Wild";
+        let publisher = b"Nintendo";
+        uncompressed[..title.len()].copy_from_slice(title);
+        uncompressed[0x200..0x200 + publisher.len()].copy_from_slice(publisher);
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&uncompressed).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut raw = vec![0u8; NACP_SIZE];
+        raw[0..2].copy_from_slice(&(compressed.len() as u16).to_le_bytes());
+        raw[2..2 + compressed.len()].copy_from_slice(&compressed);
+        raw[0x3060..0x3065].copy_from_slice(b"1.9.0");
+        raw[TITLES_DATA_FORMAT_OFFSET] = 1;
+
+        let nacp = Nacp::parse(&raw).unwrap();
+        assert_eq!(
+            nacp.primary_title(),
+            Some(("The Legend of Zelda: Breath of the Wild", "Nintendo"))
+        );
+        assert_eq!(nacp.display_version, "1.9.0");
     }
 }

@@ -53,11 +53,13 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
         Some(3)
     } else if trimmed.contains(": RomFS")
         || lower.starts_with("[romfs]")
+        || (lower.starts_with("[program ") && lower.contains("/ romfs]"))
         || trimmed.starts_with("Extracting Update ")
     {
         Some(2)
     } else if trimmed.contains(": ExeFS")
         || lower.starts_with("[exefs]")
+        || (lower.starts_with("[program ") && lower.contains("/ exefs]"))
         || trimmed.starts_with("Extracting game ")
         || trimmed.starts_with("Extracting Base ")
     {
@@ -70,6 +72,11 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
         || trimmed.starts_with("Reading title metadata")
         || trimmed.starts_with("Opened ")
         || trimmed.starts_with("[NUP]")
+        || trimmed.starts_with("[Switch]")
+        || trimmed.starts_with("[NSP]")
+        || trimmed.starts_with("[NSZ]")
+        || trimmed.starts_with("[XCI]")
+        || trimmed.starts_with("[XCZ]")
         || trimmed.contains("] Indexing ")
         || trimmed.contains("] Unpacking ")
         || trimmed.contains("] Extracting ")
@@ -226,10 +233,33 @@ fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
 }
 
 impl UnpackerApp {
-    pub(crate) fn is_log_at_bottom(&self) -> bool {
-        let max_y = self.log_scroll_handle.max_offset().y;
-        let cur_y = -self.log_scroll_handle.offset().y;
-        max_y <= px(1.0) || (max_y - cur_y) <= px(4.0)
+    pub(crate) fn clear_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.log_buffer.clear();
+        self.log_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+    }
+
+    fn sync_log_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.log_buffer.clone();
+        self.log_input.update(cx, |state, cx| {
+            let prev_selections = state.selections();
+            let has_selection = !state.selected_range().is_empty();
+            let prev_scroll_y = state.scroll_y_f64();
+            let content_h = state.content_height_f64();
+            let at_bottom = content_h <= 190.0 || (-prev_scroll_y + 190.0 + 24.0) >= content_h;
+
+            state.set_value(text, window, cx);
+
+            if has_selection {
+                state.set_selections(prev_selections, cx);
+                state.set_scroll_y_f64(prev_scroll_y, cx);
+            } else if at_bottom {
+                state.set_scroll_y_f64(-1.0e9, cx);
+            } else {
+                state.set_scroll_y_f64(prev_scroll_y, cx);
+            }
+        });
     }
 
     fn push_log_line(&mut self, line: &str) {
@@ -245,9 +275,6 @@ impl UnpackerApp {
             self.log_buffer.push('\n');
         }
         self.log_buffer.push_str(line);
-        for part in line.split('\n') {
-            self.log_lines.push(part.to_string());
-        }
     }
 
     pub(crate) fn copy_log(&mut self, cx: &mut Context<Self>) {
@@ -412,10 +439,7 @@ impl UnpackerApp {
         self.output_items.clear();
         self.last_error.clear();
         self.show_resume_banner = false;
-        self.log_lines.clear();
-        self.log_buffer.clear();
-        self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
-        self.log_auto_follow = true;
+        self.clear_log(window, cx);
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
@@ -464,12 +488,9 @@ impl UnpackerApp {
                 }
 
                 if !batch.is_empty() {
-                    let update_res = window_handle.update(cx, |_, _window, cx| {
+                    let update_res = window_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
                             let mut log_dirty = false;
-                            if app.log_scroll_handle.max_offset().y > px(1.0) {
-                                app.log_auto_follow = app.is_log_at_bottom();
-                            }
                             for msg in batch {
                                 match msg {
                                     WorkerMessage::Log(line) => {
@@ -520,8 +541,8 @@ impl UnpackerApp {
                                     }
                                 }
                             }
-                            if log_dirty && app.log_auto_follow {
-                                app.log_scroll_handle.scroll_to_bottom();
+                            if log_dirty {
+                                app.sync_log_input(window, cx);
                             }
                             cx.notify();
                         });
@@ -533,7 +554,7 @@ impl UnpackerApp {
                 }
 
                 if finished && !received_terminal {
-                    let _ = window_handle.update(cx, |_, _window, cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
                             if app.running {
                                 let detail = "Extraction worker stopped unexpectedly.".to_string();
@@ -546,9 +567,7 @@ impl UnpackerApp {
                                 app.screen = AppScreen::Failed;
                                 app.invalidate_resume_cache();
                                 app.push_log_line(&detail);
-                                if app.log_auto_follow {
-                                    app.log_scroll_handle.scroll_to_bottom();
-                                }
+                                app.sync_log_input(window, cx);
                                 cx.notify();
                             }
                         });

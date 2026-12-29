@@ -12,18 +12,176 @@ use crate::extractor::{
     resolve_safe_work_dir, save_state,
 };
 use crate::ncz::decompress_ncz;
+use crate::nup::format_size;
 use crate::switch::cnmt::{Cnmt, ContentMetaType, ContentType};
 use crate::switch::io::SubReader;
 use crate::switch::keys::KeySet;
+use crate::switch::nacp::Nacp;
 use crate::switch::nca::{EncryptionType, FsType, Nca};
 use crate::switch::pfs::Pfs0;
-use crate::switch::romfs::extract_romfs_entries_parallel;
+use crate::switch::romfs::extract_romfs_entries_parallel_with_callback;
 use crate::switch::ticket::TitleKeyStore;
 use crate::switch::xci::Xci;
 use crate::switch::{FormatKind, detect_format};
 
 const PARALLEL_ROMFS_MIN_FILES: usize = 4;
 const PARALLEL_ROMFS_MIN_BYTES: u64 = 1024 * 1024;
+const VERBOSE_FILE_LIMIT: usize = 32;
+
+struct PartitionLogState {
+    label: String,
+    total_files: usize,
+    total_bytes: u64,
+    next_percent_milestone: usize,
+    verbose_files: bool,
+}
+
+impl PartitionLogState {
+    fn start<L: FnMut(String)>(
+        label: impl Into<String>,
+        total_files: usize,
+        total_bytes: u64,
+        note: Option<&str>,
+        log: &mut L,
+    ) -> Self {
+        let label = label.into();
+        let note_suffix = note.map(|n| format!(", {n}")).unwrap_or_default();
+        log(format!(
+            "  [{label}] {total_files} {} ({}{note_suffix})",
+            if total_files == 1 { "file" } else { "files" },
+            format_size(total_bytes),
+        ));
+        Self {
+            label,
+            total_files,
+            total_bytes,
+            next_percent_milestone: 10,
+            verbose_files: total_files <= VERBOSE_FILE_LIMIT,
+        }
+    }
+
+    fn on_file<L: FnMut(String)>(
+        &mut self,
+        rel_path: &str,
+        file_size: u64,
+        done_files: usize,
+        done_bytes: u64,
+        log: &mut L,
+    ) {
+        if self.verbose_files {
+            let normalized = rel_path.replace('\\', "/");
+            let size_desc = if file_size == 0 {
+                "empty, 0 B".to_string()
+            } else {
+                format_size(file_size)
+            };
+            log(format!("    {}/{normalized} ({size_desc})", self.label));
+        } else if let Some(pct) = (done_files * 100).checked_div(self.total_files)
+            && pct >= self.next_percent_milestone
+            && self.next_percent_milestone < 100
+        {
+            log(format!(
+                "  [{}] {}% · {} / {} files ({} / {})",
+                self.label,
+                pct,
+                done_files,
+                self.total_files,
+                format_size(done_bytes),
+                format_size(self.total_bytes),
+            ));
+            self.next_percent_milestone = ((pct / 10) + 1) * 10;
+        }
+    }
+
+    fn finish<L: FnMut(String)>(&self, done_files: usize, done_bytes: u64, log: &mut L) {
+        if !self.verbose_files && self.total_files > 0 {
+            log(format!(
+                "  [{}] done · {} files ({})",
+                self.label,
+                done_files,
+                format_size(done_bytes),
+            ));
+        }
+    }
+}
+
+fn container_label(path: &Path, kind: FormatKind) -> &'static str {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("nsz") {
+            return "NSZ";
+        }
+        if ext.eq_ignore_ascii_case("xcz") {
+            return "XCZ";
+        }
+        if ext.eq_ignore_ascii_case("nsp") {
+            return "NSP";
+        }
+        if ext.eq_ignore_ascii_case("xci") {
+            return "XCI";
+        }
+    }
+    match kind {
+        FormatKind::Pfs0 => "NSP",
+        FormatKind::Xci => "XCI",
+        other => other.label(),
+    }
+}
+
+fn read_control_nacp(
+    cnmt: &Cnmt,
+    nca_sources: &HashMap<String, NcaSource>,
+    keyset: &KeySet,
+    title_keys: &TitleKeyStore,
+) -> Option<Nacp> {
+    let cid = cnmt
+        .contents
+        .iter()
+        .find(|c| c.content_type == ContentType::Control)
+        .map(|c| c.content_id_hex())?;
+    let src = nca_sources.get(&cid)?;
+    let mut nca = Nca::open(src.open().ok()?, keyset, title_keys).ok()?;
+    let mut romfs = nca.open_romfs_section(0).ok()?;
+    let idx = romfs.files().iter().position(|f| {
+        f.rel_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("control.nacp"))
+    })?;
+    let mut sub = romfs.open_file(idx).ok()?;
+    let mut buf = Vec::new();
+    sub.read_to_end(&mut buf).ok()?;
+    Nacp::parse(&buf).ok()
+}
+
+fn format_nacp_meta_suffix(nacp: Option<&Nacp>) -> String {
+    let Some(nacp) = nacp else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some((name, _)) = nacp.primary_title()
+        && !name.is_empty()
+    {
+        parts.push(name.to_string());
+    }
+    if !nacp.display_version.is_empty() {
+        let dv = &nacp.display_version;
+        if dv.starts_with('v') || dv.starts_with('V') {
+            parts.push(dv.clone());
+        } else {
+            parts.push(format!("v{dv}"));
+        }
+    }
+    if let Some((_, publisher)) = nacp.primary_title()
+        && !publisher.is_empty()
+    {
+        parts.push(publisher.to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" · "))
+    }
+}
 
 #[derive(Serialize)]
 struct NativeExtractionEntry {
@@ -91,46 +249,58 @@ fn nca_content_id_from_name(name: &str) -> Option<(String, bool)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_standalone_romfs<P: FnMut(ProgressEvent)>(
+fn extract_standalone_romfs<L: FnMut(String), P: FnMut(ProgressEvent)>(
     src: &NcaSource,
     sec_idx: usize,
     keyset: &KeySet,
     title_keys: &TitleKeyStore,
     romfs_dir: &Path,
     stage: &str,
+    part_label: &str,
     cancelled: &AtomicBool,
+    log: &mut L,
     progress: &mut P,
-) -> Result<(), String> {
+) -> Result<(usize, u64), String> {
     let mut nca = Nca::open(src.open()?, keyset, title_keys)?;
     let comp_table = nca.read_compression_table(sec_idx)?;
     let mut romfs = nca.open_romfs_section(sec_idx)?;
-    if romfs.files().len() >= PARALLEL_ROMFS_MIN_FILES
-        && romfs.total_bytes() >= PARALLEL_ROMFS_MIN_BYTES
-    {
-        let dirs = romfs.dirs().to_vec();
-        let files = romfs.files().to_vec();
-        drop(romfs);
-        drop(nca);
-        extract_romfs_entries_parallel(
-            &dirs,
-            &files,
-            romfs_dir,
-            stage,
-            || {
-                let worker_nca = Nca::open(src.open()?, keyset, title_keys)?;
-                worker_nca.into_section_data_reader(sec_idx, comp_table.clone())
-            },
-            cancelled,
-            progress,
-        )?;
-    } else {
-        romfs.extract_all(romfs_dir, stage, cancelled, progress)?;
-    }
-    Ok(())
+    let total_files = romfs.files().len();
+    let total_bytes = romfs.total_bytes();
+    let mut part = PartitionLogState::start(part_label, total_files, total_bytes, None, log);
+    let (done_files, done_bytes) =
+        if total_files >= PARALLEL_ROMFS_MIN_FILES && total_bytes >= PARALLEL_ROMFS_MIN_BYTES {
+            let dirs = romfs.dirs().to_vec();
+            let files = romfs.files().to_vec();
+            drop(romfs);
+            drop(nca);
+            extract_romfs_entries_parallel_with_callback(
+                &dirs,
+                &files,
+                romfs_dir,
+                stage,
+                || {
+                    let worker_nca = Nca::open(src.open()?, keyset, title_keys)?;
+                    worker_nca.into_section_data_reader(sec_idx, comp_table.clone())
+                },
+                cancelled,
+                progress,
+                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
+            )?
+        } else {
+            romfs.extract_all_with_callback(
+                romfs_dir,
+                stage,
+                cancelled,
+                progress,
+                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
+            )?
+        };
+    part.finish(done_files, done_bytes, log);
+    Ok((done_files, done_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_patched_romfs<P: FnMut(ProgressEvent)>(
+fn extract_patched_romfs<L: FnMut(String), P: FnMut(ProgressEvent)>(
     patch_src: &NcaSource,
     patch_idx: usize,
     base_src: &NcaSource,
@@ -139,9 +309,11 @@ fn extract_patched_romfs<P: FnMut(ProgressEvent)>(
     title_keys: &TitleKeyStore,
     romfs_dir: &Path,
     stage: &str,
+    part_label: &str,
     cancelled: &AtomicBool,
+    log: &mut L,
     progress: &mut P,
-) -> Result<(), String> {
+) -> Result<(usize, u64), String> {
     let mut patch_nca = Nca::open(patch_src.open()?, keyset, title_keys)?;
     let (relocation, subsection) = patch_nca.read_bktr_tables(patch_idx)?;
     let mut base_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
@@ -164,34 +336,50 @@ fn extract_patched_romfs<P: FnMut(ProgressEvent)>(
     drop(base_nca);
     drop(patch_nca);
 
-    if files.len() >= PARALLEL_ROMFS_MIN_FILES && total_bytes >= PARALLEL_ROMFS_MIN_BYTES {
-        extract_romfs_entries_parallel(
-            &dirs,
-            &files,
-            romfs_dir,
-            stage,
-            || {
-                let w_patch = Nca::open(patch_src.open()?, keyset, title_keys)?;
-                let w_base = Nca::open(base_src.open()?, keyset, title_keys)?;
-                w_patch.into_patched_romfs_data(
-                    patch_idx,
-                    w_base,
-                    base_idx,
-                    relocation.clone(),
-                    subsection.clone(),
-                    comp_table.clone(),
-                )
-            },
-            cancelled,
-            progress,
-        )?;
-    } else {
-        let mut p_nca = Nca::open(patch_src.open()?, keyset, title_keys)?;
-        let mut b_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
-        let mut romfs = p_nca.open_patched_romfs_section(patch_idx, &mut b_nca, base_idx)?;
-        romfs.extract_all(romfs_dir, stage, cancelled, progress)?;
-    }
-    Ok(())
+    let mut part = PartitionLogState::start(
+        part_label,
+        files.len(),
+        total_bytes,
+        Some("BKTR patched"),
+        log,
+    );
+    let (done_files, done_bytes) =
+        if files.len() >= PARALLEL_ROMFS_MIN_FILES && total_bytes >= PARALLEL_ROMFS_MIN_BYTES {
+            extract_romfs_entries_parallel_with_callback(
+                &dirs,
+                &files,
+                romfs_dir,
+                stage,
+                || {
+                    let w_patch = Nca::open(patch_src.open()?, keyset, title_keys)?;
+                    let w_base = Nca::open(base_src.open()?, keyset, title_keys)?;
+                    w_patch.into_patched_romfs_data(
+                        patch_idx,
+                        w_base,
+                        base_idx,
+                        relocation.clone(),
+                        subsection.clone(),
+                        comp_table.clone(),
+                    )
+                },
+                cancelled,
+                progress,
+                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
+            )?
+        } else {
+            let mut p_nca = Nca::open(patch_src.open()?, keyset, title_keys)?;
+            let mut b_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
+            let mut romfs = p_nca.open_patched_romfs_section(patch_idx, &mut b_nca, base_idx)?;
+            romfs.extract_all_with_callback(
+                romfs_dir,
+                stage,
+                cancelled,
+                progress,
+                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
+            )?
+        };
+    part.finish(done_files, done_bytes, log);
+    Ok((done_files, done_bytes))
 }
 
 /// Pure-Rust streaming extraction for `.nsp`, `.nsz`, `.xci`, and `.xcz` packages.
@@ -274,8 +462,17 @@ where
     let mut pending_ncz: Vec<(String, PathBuf, u64, u64)> = Vec::new();
 
     // Pass 1: Index all containers, load tickets, and collect .cnmt.nca + content NCAs.
-    log("Scanning Switch containers (streaming, no temporary NCA copies).".to_string());
     let total_inputs = inputs.len();
+    let total_input_bytes: u64 = inputs
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    if total_inputs > 1 {
+        log(format!(
+            "[Switch] {total_inputs} containers ({}, streaming)",
+            format_size(total_input_bytes)
+        ));
+    }
     for (input_idx, input) in inputs.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
             return Err("Cancelled. Partial output was retained for resume.".to_string());
@@ -284,15 +481,25 @@ where
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| input.display().to_string());
-        log(format!(
-            "[{}/{}] Indexing {file_name}",
-            input_idx + 1,
-            total_inputs
-        ));
+        let file_size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         let mut file =
             File::open(input).map_err(|e| format!("Failed to open {}: {e}", input.display()))?;
         let kind = detect_format(&mut file)
             .map_err(|e| format!("Failed to detect format of {}: {e}", input.display()))?;
+        let label = container_label(input, kind);
+        if total_inputs == 1 {
+            log(format!(
+                "[{label}] {file_name} ({}, streaming)",
+                format_size(file_size)
+            ));
+        } else {
+            log(format!(
+                "  [{}/{}] {label} · {file_name} ({})",
+                input_idx + 1,
+                total_inputs,
+                format_size(file_size)
+            ));
+        }
 
         match kind {
             FormatKind::Pfs0 => {
@@ -396,14 +603,9 @@ where
     }
 
     // Pass 2: Decrypt and parse all .cnmt.nca files in memory (early keygen check).
+    progress(ProgressEvent::indeterminate("Reading metadata"));
     let mut raw_titles: Vec<Cnmt> = Vec::new();
-    let total_cnmts = cnmt_sources.len();
-    for (cnmt_idx, (name, src)) in cnmt_sources.iter().enumerate() {
-        log(format!(
-            "Reading title metadata ({}/{})",
-            cnmt_idx + 1,
-            total_cnmts
-        ));
+    for (name, src) in &cnmt_sources {
         let sub = src.open()?;
         let mut nca = Nca::open(sub, &keyset, &title_keys)
             .map_err(|e| format!("Failed to open {name}: {e}"))?;
@@ -450,6 +652,87 @@ where
             ));
         }
         patches.insert(app_id, patch);
+    }
+
+    let dlcs: Vec<&Cnmt> = titles
+        .iter()
+        .filter(|t| t.meta_type == ContentMetaType::AddOnContent)
+        .collect();
+
+    // Best-effort Control NACP lookup for game titles (title name, display version, publisher).
+    let mut base_nacps: HashMap<u64, Nacp> = HashMap::new();
+    for (&app_id, &base) in &bases {
+        let nacp = patches
+            .get(&app_id)
+            .and_then(|p| read_control_nacp(p, &nca_sources, &keyset, &title_keys))
+            .or_else(|| read_control_nacp(base, &nca_sources, &keyset, &title_keys));
+        if let Some(n) = nacp {
+            base_nacps.insert(app_id, n);
+        }
+    }
+
+    // Emit NUP-style metadata summary for all discovered titles.
+    let total_plan_titles = bases.len() + dlcs.len();
+    let mut kind_parts = Vec::new();
+    if !bases.is_empty() {
+        kind_parts.push(format!(
+            "{} {}",
+            bases.len(),
+            if bases.len() == 1 { "game" } else { "games" }
+        ));
+    }
+    if !dlcs.is_empty() {
+        kind_parts.push(format!(
+            "{} {}",
+            dlcs.len(),
+            if dlcs.len() == 1 { "DLC" } else { "DLCs" }
+        ));
+    }
+    let total_ncas = nca_sources.len() + pending_ncz.len();
+    log(format!(
+        "[Switch] Metadata verified · {} {} ({}), {} {}",
+        total_plan_titles,
+        if total_plan_titles == 1 {
+            "title"
+        } else {
+            "titles"
+        },
+        kind_parts.join(", "),
+        total_ncas,
+        if total_ncas == 1 { "NCA" } else { "NCAs" }
+    ));
+    let mut plan_idx = 0usize;
+    for (&app_id, &base) in &bases {
+        plan_idx += 1;
+        let patch = patches.get(&app_id).copied();
+        let chosen_ver = patch.map_or(base.version, |p| p.version);
+        let root = if bases.len() > 1 {
+            out_dir.join(format!("{app_id:016X}"))
+        } else {
+            out_dir.to_path_buf()
+        };
+        let meta_suffix = format_nacp_meta_suffix(base_nacps.get(&app_id));
+        let flag_suffix = if patch.is_some() { " [updated]" } else { "" };
+        log(format!(
+            "  [Title {plan_idx}/{total_plan_titles}] Base {app_id:016X} v{chosen_ver}{meta_suffix}{flag_suffix} -> {}",
+            root.display()
+        ));
+    }
+    for &dlc in &dlcs {
+        plan_idx += 1;
+        let mut root = out_dir.to_path_buf();
+        if bases.len() > 1
+            && let Some(app_id) = dlc.application_id
+        {
+            root = root.join(format!("{app_id:016X}"));
+        }
+        root = root.join("DLC").join(format!("{:016X}", dlc.title_id));
+        log(format!(
+            "  [Title {plan_idx}/{total_plan_titles}] DLC {:016X} v{} -> {}",
+            dlc.title_id,
+            dlc.version,
+            root.display()
+        ));
     }
 
     // Pass 3: Decompress needed .ncz files in parallel into a persistent _nsp_work_* dir (for resume).
@@ -606,6 +889,8 @@ where
 
     // Pass 4: Extract Base (+ Update via BKTR) Programs.
     let mut results: Vec<NativeExtractionEntry> = Vec::new();
+    let mut grand_files = 0usize;
+    let mut grand_bytes = 0u64;
     for (&app_id, &base) in &bases {
         let patch = patches.get(&app_id).copied();
         let root = if bases.len() > 1 {
@@ -638,15 +923,18 @@ where
         }
 
         let chosen_ver = patch.map_or(base.version, |p| p.version);
-        let suffix = if patch.is_some() {
-            " (updated)"
-        } else {
-            " (base)"
-        };
+        let title_suffix = base_nacps
+            .get(&app_id)
+            .and_then(|n| n.primary_title())
+            .map(|(name, _)| format!(" ({name})"))
+            .unwrap_or_default();
+        let flag_suffix = if patch.is_some() { " [updated]" } else { "" };
         log(format!(
-            "Extracting game {app_id:016X}, version {chosen_ver}{suffix}"
+            "Extracting Base {app_id:016X} v{chosen_ver}{title_suffix}{flag_suffix} -> {}",
+            root.display()
         ));
 
+        let multi_prog = base_progs.len() > 1;
         for (&index, base_cid) in &base_progs {
             let target = if index == 0 {
                 root.clone()
@@ -673,22 +961,46 @@ where
                 .and_then(|h| h.as_ref())
                 .cloned();
 
+            let exefs_label = if multi_prog {
+                format!("program {index} / exefs")
+            } else {
+                "exefs".to_string()
+            };
+            let romfs_label = if multi_prog {
+                format!("program {index} / romfs")
+            } else {
+                "romfs".to_string()
+            };
+
             // Section 0: ExeFS (PFS0)
             if has_exefs {
                 let exefs_key = format!("game:{app_id:016X}:prog:{index}:exefs");
                 let exefs_dir = target.join("exefs");
                 if state.completed_targets.contains(&exefs_key) && exefs_dir.join("main").is_file()
                 {
-                    log(format!(
-                        "  Program {index}: ExeFS (already extracted, skipping)"
-                    ));
+                    log(format!("  [{exefs_label}] already extracted, skipping"));
                 } else {
                     if exefs_dir.exists() {
                         let _ = fs::remove_dir_all(&exefs_dir);
                     }
-                    log(format!("  Program {index}: ExeFS"));
                     let mut exefs = active_nca.open_pfs0_section(0)?;
-                    exefs.extract_all(&exefs_dir, &cancelled)?;
+                    let exefs_files = exefs.entries().len();
+                    let exefs_bytes: u64 = exefs.entries().iter().map(|e| e.size).sum();
+                    let mut part = PartitionLogState::start(
+                        &exefs_label,
+                        exefs_files,
+                        exefs_bytes,
+                        None,
+                        log,
+                    );
+                    let (done_files, done_bytes) = exefs.extract_all_with_callback(
+                        &exefs_dir,
+                        &cancelled,
+                        &mut |name, sz, done, bytes| part.on_file(name, sz, done, bytes, log),
+                    )?;
+                    part.finish(done_files, done_bytes, log);
+                    grand_files = grand_files.saturating_add(done_files);
+                    grand_bytes = grand_bytes.saturating_add(done_bytes);
                     state.completed_targets.push(exefs_key);
                     save_state(out_dir, &state)?;
                 }
@@ -702,16 +1014,14 @@ where
                 let romfs_key = format!("game:{app_id:016X}:prog:{index}:romfs");
                 let romfs_dir = target.join("romfs");
                 if state.completed_targets.contains(&romfs_key) && romfs_dir.is_dir() {
-                    log(format!(
-                        "  Program {index}: RomFS (already extracted, skipping)"
-                    ));
+                    log(format!("  [{romfs_label}] already extracted, skipping"));
                 } else {
                     if romfs_dir.exists() {
                         let _ = fs::remove_dir_all(&romfs_dir);
                     }
                     let stage = format!("Program {index}: RomFS");
-                    log(format!("  {stage}"));
-                    if fs1.encryption_type == EncryptionType::AesCtrEx {
+                    let (done_files, done_bytes) = if fs1.encryption_type == EncryptionType::AesCtrEx
+                    {
                         let base_src = nca_sources
                             .get(base_cid)
                             .ok_or_else(|| format!("Missing base Program NCA {base_cid}.nca"))?;
@@ -724,9 +1034,11 @@ where
                             &title_keys,
                             &romfs_dir,
                             &stage,
+                            &romfs_label,
                             &cancelled,
+                            log,
                             progress,
-                        )?;
+                        )?
                     } else {
                         extract_standalone_romfs(
                             active_src,
@@ -735,10 +1047,14 @@ where
                             &title_keys,
                             &romfs_dir,
                             &stage,
+                            &romfs_label,
                             &cancelled,
+                            log,
                             progress,
-                        )?;
-                    }
+                        )?
+                    };
+                    grand_files = grand_files.saturating_add(done_files);
+                    grand_bytes = grand_bytes.saturating_add(done_bytes);
                     state.completed_targets.push(romfs_key);
                     save_state(out_dir, &state)?;
                 }
@@ -755,10 +1071,7 @@ where
     }
 
     // Pass 5: Extract DLCs.
-    for dlc in titles
-        .iter()
-        .filter(|t| t.meta_type == ContentMetaType::AddOnContent)
-    {
+    for &dlc in &dlcs {
         let mut root = out_dir.to_path_buf();
         if bases.len() > 1
             && let Some(app_id) = dlc.application_id
@@ -774,8 +1087,8 @@ where
             .collect();
         if data_entries.is_empty() {
             log(format!(
-                "DLC {:016X}: no Data NCA; entitlement only, no RomFS to extract.",
-                dlc.title_id
+                "DLC {:016X} v{}: no Data NCA (entitlement only, no RomFS to extract)",
+                dlc.title_id, dlc.version
             ));
             results.push(NativeExtractionEntry {
                 title_id: format!("{:016X}", dlc.title_id),
@@ -787,21 +1100,29 @@ where
             continue;
         }
 
-        log(format!("Extracting DLC {:016X}", dlc.title_id));
+        log(format!(
+            "Extracting DLC {:016X} v{} -> {}",
+            dlc.title_id,
+            dlc.version,
+            root.display()
+        ));
+        let multi_data = data_entries.len() > 1;
         for entry in &data_entries {
             let cid = entry.content_id_hex();
-            let target = if data_entries.len() == 1 {
+            let target = if !multi_data {
                 root.clone()
             } else {
                 root.join(format!("content-{}", entry.id_offset))
             };
+            let part_label = if !multi_data {
+                "romfs".to_string()
+            } else {
+                format!("content-{} / romfs", entry.id_offset)
+            };
             let dlc_key = format!("dlc:{:016X}:content:{}", dlc.title_id, entry.id_offset);
             let romfs_dir = target.join("romfs");
             if state.completed_targets.contains(&dlc_key) && romfs_dir.is_dir() {
-                log(format!(
-                    "  DLC {:016X} content {}: already extracted, skipping",
-                    dlc.title_id, entry.id_offset
-                ));
+                log(format!("  [{part_label}] already extracted, skipping"));
                 continue;
             }
             if romfs_dir.exists() {
@@ -811,16 +1132,20 @@ where
                 .get(&cid)
                 .ok_or_else(|| format!("Missing DLC Data NCA {cid}.nca"))?;
             let stage = format!("DLC {:016X} RomFS", dlc.title_id);
-            extract_standalone_romfs(
+            let (done_files, done_bytes) = extract_standalone_romfs(
                 src,
                 0,
                 &keyset,
                 &title_keys,
                 &romfs_dir,
                 &stage,
+                &part_label,
                 &cancelled,
+                log,
                 progress,
             )?;
+            grand_files = grand_files.saturating_add(done_files);
+            grand_bytes = grand_bytes.saturating_add(done_bytes);
             state.completed_targets.push(dlc_key);
             save_state(out_dir, &state)?;
         }
@@ -852,6 +1177,10 @@ where
         let _ = fs::remove_dir_all(wd);
     }
 
-    log(format!("Done. Files are in {}", out_dir.display()));
+    log(format!(
+        "Done. Extracted {grand_files} files ({}) to {}.",
+        format_size(grand_bytes),
+        out_dir.display()
+    ));
     Ok(())
 }

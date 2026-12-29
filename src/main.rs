@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, TitleBar, h_flex,
-    input::InputState, scroll::ScrollableElement as _, tooltip::Tooltip, v_flex,
-    window_corner_radii,
+    input::{InputState, TextareaState},
+    scroll::ScrollableElement as _,
+    tooltip::Tooltip,
+    v_flex, window_corner_radii,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -76,10 +78,8 @@ struct UnpackerApp {
     nsp_paths: Vec<PathBuf>,
     nup_cache: HashMap<PathBuf, Option<NupEntrySummary>>,
     last_run_entries: Vec<NspEntryMeta>,
-    log_lines: Vec<String>,
     log_buffer: String,
-    log_scroll_handle: ScrollHandle,
-    log_auto_follow: bool,
+    log_input: Entity<TextareaState>,
     log_copied: bool,
     theme_pref: ThemePref,
     running: bool,
@@ -201,6 +201,11 @@ impl UnpackerApp {
                 .placeholder("Choose a new or empty output folder")
                 .default_value(restored_output)
         });
+        let log_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Extraction log will appear here…")
+                .soft_wrap(true)
+        });
         Self {
             screen: AppScreen::Ready,
             keys_input,
@@ -209,10 +214,8 @@ impl UnpackerApp {
             nsp_paths: restored_inputs,
             nup_cache: HashMap::new(),
             last_run_entries: Vec::new(),
-            log_lines: Vec::new(),
             log_buffer: String::new(),
-            log_scroll_handle: ScrollHandle::new(),
-            log_auto_follow: true,
+            log_input,
             log_copied: false,
             theme_pref: initial_theme,
             running: false,
@@ -488,10 +491,7 @@ impl UnpackerApp {
             self.nsp_paths.clear();
             self.nup_cache.clear();
             self.last_run_entries.clear();
-            self.log_lines.clear();
-            self.log_buffer.clear();
-            self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
-            self.log_auto_follow = true;
+            self.clear_log(window, cx);
             self.sync_default_output(window, cx);
         }
         cx.notify();
@@ -670,15 +670,46 @@ impl Render for UnpackerApp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisplayEnv {
+    has_ssh: bool,
+    has_linux_display: bool,
+    is_linux: bool,
+}
+
+impl DisplayEnv {
+    fn from_process() -> Self {
+        let non_empty = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        Self {
+            has_ssh: non_empty("SSH_CONNECTION") || non_empty("SSH_CLIENT") || non_empty("SSH_TTY"),
+            has_linux_display: non_empty("DISPLAY") || non_empty("WAYLAND_DISPLAY"),
+            is_linux: cfg!(target_os = "linux"),
+        }
+    }
+
+    fn should_fallback_to_cli(self) -> bool {
+        self.has_ssh || (self.is_linux && !self.has_linux_display)
+    }
+
+    fn can_launch_explicit_gui(self) -> bool {
+        !self.is_linux || self.has_linux_display
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation<'a> {
     Gui,
+    CliHelp,
     Cli(&'a [String]),
 }
 
-fn classify_invocation(args: &[String]) -> Result<Invocation<'_>, String> {
+fn classify_invocation(args: &[String], env: DisplayEnv) -> Result<Invocation<'_>, String> {
     let Some(first) = args.first().map(String::as_str) else {
-        return Ok(Invocation::Gui);
+        return if env.should_fallback_to_cli() {
+            Ok(Invocation::CliHelp)
+        } else {
+            Ok(Invocation::Gui)
+        };
     };
 
     if first == "gui" {
@@ -687,6 +718,12 @@ fn classify_invocation(args: &[String]) -> Result<Invocation<'_>, String> {
                 "Unexpected argument for gui: {}\nRun `nxtract --help` for usage.",
                 args[1]
             ));
+        }
+        if !env.can_launch_explicit_gui() {
+            return Err(
+                "No display server detected (DISPLAY and WAYLAND_DISPLAY are not set).\nRun `nxtract --help` for headless CLI usage."
+                    .to_string(),
+            );
         }
         return Ok(Invocation::Gui);
     }
@@ -733,11 +770,17 @@ fn run_gui() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let env = DisplayEnv::from_process();
 
-    match classify_invocation(&args) {
+    match classify_invocation(&args, env) {
         Ok(Invocation::Gui) => {
             run_gui();
             ExitCode::SUCCESS
+        }
+        Ok(Invocation::CliHelp) => {
+            #[cfg(windows)]
+            attach_parent_console_if_needed();
+            cli::run(&["--help".to_string()])
         }
         Ok(Invocation::Cli(cli_args)) => {
             #[cfg(windows)]
@@ -755,9 +798,39 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod dispatch_tests {
-    use super::{Invocation, classify_invocation};
+    use super::{DisplayEnv, Invocation, classify_invocation};
     use crate::cli;
     use std::process::ExitCode;
+
+    const LOCAL_DESKTOP: DisplayEnv = DisplayEnv {
+        has_ssh: false,
+        has_linux_display: true,
+        is_linux: false,
+    };
+
+    const LINUX_DESKTOP: DisplayEnv = DisplayEnv {
+        has_ssh: false,
+        has_linux_display: true,
+        is_linux: true,
+    };
+
+    const LINUX_HEADLESS: DisplayEnv = DisplayEnv {
+        has_ssh: false,
+        has_linux_display: false,
+        is_linux: true,
+    };
+
+    const SSH_SESSION: DisplayEnv = DisplayEnv {
+        has_ssh: true,
+        has_linux_display: false,
+        is_linux: false,
+    };
+
+    const LINUX_SSH_WITH_X11: DisplayEnv = DisplayEnv {
+        has_ssh: true,
+        has_linux_display: true,
+        is_linux: true,
+    };
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| (*x).to_string()).collect()
@@ -766,21 +839,67 @@ mod dispatch_tests {
     #[test]
     fn test_classify_gui_invocations() {
         let empty: Vec<String> = Vec::new();
-        assert_eq!(classify_invocation(&empty), Ok(Invocation::Gui));
+        assert_eq!(
+            classify_invocation(&empty, LOCAL_DESKTOP),
+            Ok(Invocation::Gui)
+        );
+        assert_eq!(
+            classify_invocation(&empty, LINUX_DESKTOP),
+            Ok(Invocation::Gui)
+        );
 
         let gui = s(&["gui"]);
-        assert_eq!(classify_invocation(&gui), Ok(Invocation::Gui));
+        assert_eq!(
+            classify_invocation(&gui, LOCAL_DESKTOP),
+            Ok(Invocation::Gui)
+        );
+        assert_eq!(
+            classify_invocation(&gui, LINUX_DESKTOP),
+            Ok(Invocation::Gui)
+        );
 
         let gui_extra = s(&["gui", "--unexpected"]);
-        let err = classify_invocation(&gui_extra).unwrap_err();
+        let err = classify_invocation(&gui_extra, LOCAL_DESKTOP).unwrap_err();
         assert!(err.contains("Unexpected argument for gui: --unexpected"));
+    }
+
+    #[test]
+    fn test_classify_headless_and_ssh_fallback() {
+        let empty: Vec<String> = Vec::new();
+        let gui = s(&["gui"]);
+
+        // Bare invocation falls back to CLI help on headless Linux and SSH sessions.
+        assert_eq!(
+            classify_invocation(&empty, LINUX_HEADLESS),
+            Ok(Invocation::CliHelp)
+        );
+        assert_eq!(
+            classify_invocation(&empty, SSH_SESSION),
+            Ok(Invocation::CliHelp)
+        );
+        assert_eq!(
+            classify_invocation(&empty, LINUX_SSH_WITH_X11),
+            Ok(Invocation::CliHelp)
+        );
+
+        // Explicit `gui` fails cleanly on headless Linux, but is allowed when a display exists.
+        let err = classify_invocation(&gui, LINUX_HEADLESS).unwrap_err();
+        assert!(err.contains("No display server detected"));
+        assert_eq!(
+            classify_invocation(&gui, LINUX_SSH_WITH_X11),
+            Ok(Invocation::Gui)
+        );
+        assert_eq!(classify_invocation(&gui, SSH_SESSION), Ok(Invocation::Gui));
     }
 
     #[test]
     fn test_classify_cli_invocations_and_passthrough() {
         for token in ["-h", "--help", "help", "-V", "--version", "version"] {
             let args = s(&[token]);
-            assert_eq!(classify_invocation(&args), Ok(Invocation::Cli(&args)));
+            assert_eq!(
+                classify_invocation(&args, LOCAL_DESKTOP),
+                Ok(Invocation::Cli(&args))
+            );
         }
 
         for cmd in [
@@ -791,11 +910,17 @@ mod dispatch_tests {
             vec!["verify", "dir_a", "dir_b", "--ignore-meta"],
         ] {
             let args = s(&cmd);
-            assert_eq!(classify_invocation(&args), Ok(Invocation::Cli(&args)));
+            assert_eq!(
+                classify_invocation(&args, LOCAL_DESKTOP),
+                Ok(Invocation::Cli(&args))
+            );
         }
 
         let unknown = s(&["typo", "--flag"]);
-        assert_eq!(classify_invocation(&unknown), Ok(Invocation::Cli(&unknown)));
+        assert_eq!(
+            classify_invocation(&unknown, LOCAL_DESKTOP),
+            Ok(Invocation::Cli(&unknown))
+        );
         assert_eq!(cli::run(&unknown), ExitCode::FAILURE);
     }
 }

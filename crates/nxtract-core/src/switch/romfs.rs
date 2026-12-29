@@ -189,6 +189,29 @@ impl<R: Read + Seek> RomFs<R> {
     where
         P: FnMut(ProgressEvent),
     {
+        self.extract_all_with_callback(
+            out_dir,
+            stage_label,
+            cancelled,
+            progress,
+            &mut |_, _, _, _| {},
+        )
+    }
+
+    /// Extract the entire RomFS tree into `out_dir`, invoking `on_file` after each
+    /// file completes with `(rel_path, file_size, completed_files, completed_bytes)`.
+    pub fn extract_all_with_callback<P, F>(
+        &mut self,
+        out_dir: &Path,
+        stage_label: &str,
+        cancelled: &AtomicBool,
+        progress: &mut P,
+        on_file: &mut F,
+    ) -> Result<(usize, u64), String>
+    where
+        P: FnMut(ProgressEvent),
+        F: FnMut(&str, u64, usize, u64),
+    {
         fs::create_dir_all(out_dir)
             .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
 
@@ -277,6 +300,7 @@ impl<R: Read + Seek> RomFs<R> {
             writer
                 .flush()
                 .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+            on_file(&current_name, entry.data_size, file_idx + 1, completed_bytes);
         }
 
         progress(ProgressEvent {
@@ -313,6 +337,37 @@ where
     R: Read + Seek,
     F: Fn() -> Result<R, String> + Sync,
     P: FnMut(ProgressEvent),
+{
+    extract_romfs_entries_parallel_with_callback(
+        dirs,
+        files,
+        out_dir,
+        stage_label,
+        open_reader,
+        cancelled,
+        progress,
+        &mut |_, _, _, _| {},
+    )
+}
+
+/// Parallel RomFS extraction that also invokes `on_file` on the calling thread after
+/// each file completes with `(rel_path, file_size, completed_files, completed_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_romfs_entries_parallel_with_callback<R, F, P, C>(
+    dirs: &[PathBuf],
+    files: &[RomFsFileEntry],
+    out_dir: &Path,
+    stage_label: &str,
+    open_reader: F,
+    cancelled: &AtomicBool,
+    progress: &mut P,
+    on_file: &mut C,
+) -> Result<(usize, u64), String>
+where
+    R: Read + Seek,
+    F: Fn() -> Result<R, String> + Sync,
+    P: FnMut(ProgressEvent),
+    C: FnMut(&str, u64, usize, u64),
 {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Failed to create {}: {e}", out_dir.display()))?;
@@ -353,7 +408,17 @@ where
     let completed_bytes = AtomicU64::new(0);
     let aborted = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
-    let (tx, rx) = mpsc::channel::<ProgressEvent>();
+    enum WorkerMsg {
+        Progress(ProgressEvent),
+        FileDone {
+            rel_path: String,
+            file_size: u64,
+            done_files: usize,
+            done_bytes: u64,
+        },
+    }
+
+    let (tx, rx) = mpsc::channel::<WorkerMsg>();
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -442,13 +507,13 @@ where
 
                                 if last_emit.elapsed() >= Duration::from_millis(80) {
                                     let done = completed_files.load(Ordering::Relaxed);
-                                    let _ = tx.send(ProgressEvent {
+                                    let _ = tx.send(WorkerMsg::Progress(ProgressEvent {
                                         stage: stage_label.to_string(),
                                         completed: done,
                                         total: Some(total_files),
                                         current: entry.rel_path.to_string_lossy().into_owned(),
                                         current_bytes: file_copied,
-                                    });
+                                    }));
                                     last_emit = Instant::now();
                                 }
                             }
@@ -457,7 +522,14 @@ where
                         writer
                             .flush()
                             .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
-                        completed_files.fetch_add(1, Ordering::Relaxed);
+                        let done = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+                        let bytes = completed_bytes.load(Ordering::Relaxed);
+                        let _ = tx.send(WorkerMsg::FileDone {
+                            rel_path: entry.rel_path.to_string_lossy().into_owned(),
+                            file_size: entry.data_size,
+                            done_files: done,
+                            done_bytes: bytes,
+                        });
                         Ok(())
                     })();
 
@@ -473,8 +545,16 @@ where
             });
         }
         drop(tx);
-        for ev in rx {
-            progress(ev);
+        for msg in rx {
+            match msg {
+                WorkerMsg::Progress(ev) => progress(ev),
+                WorkerMsg::FileDone {
+                    rel_path,
+                    file_size,
+                    done_files,
+                    done_bytes,
+                } => on_file(&rel_path, file_size, done_files, done_bytes),
+            }
         }
     });
 
