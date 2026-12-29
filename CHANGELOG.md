@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Fixed NUP package metadata bounds validation to allow per-package TLV metadata stored between the TOC and `blob_offset`.
+- Added `control.nacp` Format 1 DEFLATE-compressed title table decoding (`TitlesDataFormat` at `0x3215`) so newer game updates display readable titles instead of raw bytes.
+- Unified Switch package (`.nsp`, `.nsz`, `.xci`, `.xcz`) extraction logs with the `.nup` log style, including container headers, title metadata summaries, per-file or 10% milestone progress, and final extracted totals.
+- Added cross-platform headless and SSH CLI fallback so running bare `nxtract` over SSH or on Linux without `DISPLAY`/`WAYLAND_DISPLAY` prints CLI help instead of failing to launch the GUI.
+- Made the GUI extraction log panel selectable using a read-only `Textarea` while preserving active selections and auto-scroll behavior.
+
 ## 0.1.0
 
 - Removed the external `nstool` dependency in favor of pure-Rust extraction and inspection across Nintendo Switch formats (PFS0/HFS0, XCI, Ticket, CNMT, NCA2/NCA3, BKTR patching, RomFS, LZ4-compressed and sparse NCAs, NACP, CERT, NPDM, NSO0/NRO0, INI1/KIP1, NAX0, PK11/PK21, Save, and optional RSA personalized tickets).
