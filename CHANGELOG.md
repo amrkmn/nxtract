@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Added `nxtract-cli completions <shell>` to generate zero-dependency tab-completion scripts for Bash, Zsh, Fish, and PowerShell (`pwsh`), including space-safe Bash file and directory completion.
+- Added automatic syncing and repair on startup for previously managed `nxtract-cli` installs, updating `managed_cli_path` in `config.json` when the target path changes.
+- Added in-app **Update CLI** and **Repair** prompts on the Ready screen when an outdated or broken `nxtract-cli` install is detected on `PATH`, replacing the discovered binary or symlink in place.
+
 ## 0.2.0
 
 - Split the headless CLI into a standalone `nxtract-cli` workspace crate and binary (`crates/nxtract-cli`) with a native Windows console subsystem, resolving Scoop shim and terminal exit/piping issues while keeping `nxtract` as a pure desktop GUI binary.
