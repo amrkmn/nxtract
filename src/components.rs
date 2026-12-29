@@ -1,6 +1,6 @@
 use gpui_kit::component::{
-    InteractiveElementExt as _, StyledExt as _, h_flex, scroll::ScrollableElement as _,
-    tooltip::Tooltip, v_flex,
+    StyledExt as _, h_flex, input::Textarea, scroll::ScrollableElement as _, tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -191,37 +191,7 @@ impl UnpackerApp {
                             .child(copy_label),
                     ),
             )
-            .child({
-                let app_weak = cx.entity().downgrade();
-                let log_scroll_area = div()
-                    .id("log-scroll")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .lock_scroll_axis()
-                    .track_scroll(&self.log_scroll_handle)
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(pal.text_muted)
-                            .child(if self.log_lines.is_empty() {
-                                div().child("Extraction log will appear here…")
-                            } else {
-                                let mut col = v_flex().w_full();
-                                for line in &self.log_lines {
-                                    col = col.child(div().w_full().child(line.clone()));
-                                }
-                                col
-                            }),
-                    );
-
+            .child(
                 div()
                     .relative()
                     .flex()
@@ -234,21 +204,20 @@ impl UnpackerApp {
                     .border_color(pal.divider)
                     .overflow_hidden()
                     .child(
-                        gpui_kit::base::ScrollBounce::new(
-                            "log-scroll-bounce",
-                            &self.log_scroll_handle,
-                            log_scroll_area,
-                        )
-                        .on_scroll(move |_, cx| {
-                            if let Some(app) = app_weak.upgrade() {
-                                app.update(cx, |this, _| {
-                                    this.log_auto_follow = this.is_log_at_bottom();
-                                });
-                            }
-                        }),
-                    )
-                    .vertical_scrollbar(&self.log_scroll_handle)
-            })
+                        Textarea::new(&self.log_input)
+                            .readonly(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(190.0))
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(pal.text_muted),
+                    ),
+            )
     }
 
     pub(crate) fn render_run_file_card(&self, pal: &UiPalette, failed: bool) -> Div {

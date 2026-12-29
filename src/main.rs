@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, TitleBar, h_flex,
-    input::InputState, scroll::ScrollableElement as _, tooltip::Tooltip, v_flex,
-    window_corner_radii,
+    input::{InputState, TextareaState},
+    scroll::ScrollableElement as _,
+    tooltip::Tooltip,
+    v_flex, window_corner_radii,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -76,10 +78,8 @@ struct UnpackerApp {
     nsp_paths: Vec<PathBuf>,
     nup_cache: HashMap<PathBuf, Option<NupEntrySummary>>,
     last_run_entries: Vec<NspEntryMeta>,
-    log_lines: Vec<String>,
     log_buffer: String,
-    log_scroll_handle: ScrollHandle,
-    log_auto_follow: bool,
+    log_input: Entity<TextareaState>,
     log_copied: bool,
     theme_pref: ThemePref,
     running: bool,
@@ -201,6 +201,11 @@ impl UnpackerApp {
                 .placeholder("Choose a new or empty output folder")
                 .default_value(restored_output)
         });
+        let log_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Extraction log will appear here…")
+                .soft_wrap(true)
+        });
         Self {
             screen: AppScreen::Ready,
             keys_input,
@@ -209,10 +214,8 @@ impl UnpackerApp {
             nsp_paths: restored_inputs,
             nup_cache: HashMap::new(),
             last_run_entries: Vec::new(),
-            log_lines: Vec::new(),
             log_buffer: String::new(),
-            log_scroll_handle: ScrollHandle::new(),
-            log_auto_follow: true,
+            log_input,
             log_copied: false,
             theme_pref: initial_theme,
             running: false,
@@ -488,10 +491,7 @@ impl UnpackerApp {
             self.nsp_paths.clear();
             self.nup_cache.clear();
             self.last_run_entries.clear();
-            self.log_lines.clear();
-            self.log_buffer.clear();
-            self.log_scroll_handle.set_offset(point(px(0.0), px(0.0)));
-            self.log_auto_follow = true;
+            self.clear_log(window, cx);
             self.sync_default_output(window, cx);
         }
         cx.notify();
