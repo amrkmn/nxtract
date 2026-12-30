@@ -4544,7 +4544,7 @@ checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
 name = "nxtract"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "nxtract-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "indicatif",
  "nxtract-core",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "nxtract-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes 0.8.4",
  "ctr",

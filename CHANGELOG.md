@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Streamed `.ncz` decompression directly from `.nsz` and `.xcz` containers without writing intermediate `.ncz` files, reused `AES-128-CTR` ciphers per section, and switched `NCZBLOCK` decoding to bounded bulk zstd decompression with a streaming fallback for oversized blocks.
+- Added byte-level progress reporting for `.nsz`/`.xcz` decompression in both the GUI and `nxtract-cli`, including upfront NCZ header peeking for monotonic totals, `(current/total)` job numbering, per-file `Base`/`Update`/`DLC` percentages, and indented start/finish logs.
+- Added live in-file byte progress updates during `.nup` Raw and Zstd extraction.
+- Tightened UI copy and button labels across Ready, Extracting, Finished, Footer, and dialog views (`Keys…`, `Discard session`, `Update`, `Repair link`, `Add files`).
+- Updated `README.md` to reflect the separate `nxtract` and `nxtract-cli` binaries, built-in PATH setup (replacing obsolete AppImage symlink steps), `.nup` and `--partition` output layouts, and direct `.ncz` streaming.
+
 ## 0.2.1
 
 - Added `nxtract-cli completions <shell>` to generate zero-dependency tab-completion scripts for Bash, Zsh, Fish, and PowerShell (`pwsh`), including space-safe Bash file and directory completion.
