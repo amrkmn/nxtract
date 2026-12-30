@@ -209,6 +209,8 @@ pub struct ProgressEvent {
     pub total: Option<usize>,
     pub current: String,
     pub current_bytes: u64,
+    /// When `Some((done, total))`, progress represents byte counts rather than files.
+    pub byte_progress: Option<(u64, u64)>,
 }
 
 impl ProgressEvent {
@@ -219,6 +221,7 @@ impl ProgressEvent {
             total: None,
             current: String::new(),
             current_bytes: 0,
+            byte_progress: None,
         }
     }
 
@@ -235,10 +238,37 @@ impl ProgressEvent {
             total: Some(total),
             current: current.into(),
             current_bytes,
+            byte_progress: None,
+        }
+    }
+
+    pub fn bytes(
+        stage: impl Into<String>,
+        completed_bytes: u64,
+        total_bytes: u64,
+        current: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage: stage.into(),
+            completed: 0,
+            total: None,
+            current: current.into(),
+            current_bytes: completed_bytes,
+            byte_progress: Some((completed_bytes, total_bytes)),
         }
     }
 
     pub fn percentage(&self) -> Option<f64> {
+        if let Some((done, total)) = self.byte_progress {
+            if total == 0 {
+                return None;
+            }
+            if done >= total {
+                return Some(100.0);
+            }
+            let raw = 100.0 * (done as f64) / (total as f64);
+            return Some((raw * 10.0).floor() / 10.0);
+        }
         let total = self.total?;
         if total == 0 {
             return Some(100.0);
@@ -567,9 +597,17 @@ mod tests {
             total: Some(3),
             current: "a.bin".into(),
             current_bytes: 10,
+            byte_progress: None,
         };
         assert_eq!(ev.percentage(), Some(33.3));
         assert_eq!(ProgressEvent::indeterminate("Working").percentage(), None);
+        let byte_ev = ProgressEvent::bytes("Decompressing NCZ", 256, 1024, "a.ncz");
+        assert_eq!(byte_ev.percentage(), Some(25.0));
+        assert_eq!(byte_ev.byte_progress, Some((256, 1024)));
+        let overflow_ev = ProgressEvent::bytes("Decompressing NCZ", 1500, 1000, "a.ncz");
+        assert_eq!(overflow_ev.percentage(), Some(100.0));
+        let zero_byte_ev = ProgressEvent::bytes("Decompressing NCZ", 0, 0, "");
+        assert_eq!(zero_byte_ev.percentage(), None);
     }
 
     #[test]

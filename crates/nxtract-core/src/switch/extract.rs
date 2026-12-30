@@ -3,7 +3,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -11,7 +12,7 @@ use crate::extractor::{
     ExtractionState, ProgressEvent, STATE_FILE_NAME, STATE_VERSION, fingerprint_inputs, load_state,
     resolve_safe_work_dir, save_state,
 };
-use crate::ncz::decompress_ncz;
+use crate::ncz::{decompress_ncz_reader, peek_ncz_decompressed_size};
 use crate::nup::format_size;
 use crate::switch::cnmt::{Cnmt, ContentMetaType, ContentType};
 use crate::switch::io::SubReader;
@@ -27,6 +28,91 @@ use crate::switch::{FormatKind, detect_format};
 const PARALLEL_ROMFS_MIN_FILES: usize = 4;
 const PARALLEL_ROMFS_MIN_BYTES: u64 = 1024 * 1024;
 const VERBOSE_FILE_LIMIT: usize = 32;
+const NCZ_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NczJobPhase {
+    Queued,
+    Decompressing,
+    Done,
+}
+
+enum NczWorkerMsg {
+    Progress(ProgressEvent),
+    Log(String),
+}
+
+struct NczJobProgress {
+    name: String,
+    phase: NczJobPhase,
+    decomp_done: u64,
+    decomp_total: u64,
+}
+
+impl NczJobProgress {
+    fn active_summary(&self) -> Option<String> {
+        match self.phase {
+            NczJobPhase::Decompressing => {
+                let total = self.decomp_total.max(self.decomp_done).max(1);
+                let pct = (self.decomp_done.saturating_mul(100))
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100);
+                Some(format!("{} ({pct}%)", self.name))
+            }
+            NczJobPhase::Queued | NczJobPhase::Done => None,
+        }
+    }
+}
+
+struct NczProgressState {
+    jobs: Vec<NczJobProgress>,
+}
+
+impl NczProgressState {
+    fn new(jobs: Vec<(String, u64)>) -> Self {
+        Self {
+            jobs: jobs
+                .into_iter()
+                .map(|(name, compressed_len)| NczJobProgress {
+                    name,
+                    phase: NczJobPhase::Queued,
+                    decomp_done: 0,
+                    decomp_total: compressed_len,
+                })
+                .collect(),
+        }
+    }
+
+    fn snapshot(&self) -> ProgressEvent {
+        let total_jobs = self.jobs.len();
+        let done_jobs = self
+            .jobs
+            .iter()
+            .filter(|j| j.phase == NczJobPhase::Done)
+            .count();
+        let active_summaries: Vec<String> = self
+            .jobs
+            .iter()
+            .filter_map(NczJobProgress::active_summary)
+            .collect();
+        let current = active_summaries.join(" · ");
+        let current_job_num = done_jobs.saturating_add(1).min(total_jobs);
+        let decomp_done = self
+            .jobs
+            .iter()
+            .fold(0u64, |acc, j| acc.saturating_add(j.decomp_done));
+        let decomp_total = self.jobs.iter().fold(0u64, |acc, j| {
+            acc.saturating_add(j.decomp_total.max(j.decomp_done))
+        });
+        let stage = if total_jobs > 1 {
+            format!("Decompressing NCZ ({current_job_num}/{total_jobs})")
+        } else {
+            "Decompressing NCZ".to_string()
+        };
+        ProgressEvent::bytes(stage, decomp_done, decomp_total, current)
+    }
+}
 
 struct PartitionLogState {
     label: String,
@@ -774,6 +860,21 @@ where
                 created
             };
 
+            let mut cid_roles: HashMap<String, &'static str> = HashMap::new();
+            for t in &titles {
+                let role = match t.meta_type {
+                    ContentMetaType::Application => "Base",
+                    ContentMetaType::Patch => "Update",
+                    ContentMetaType::AddOnContent => "DLC",
+                    _ => "Content",
+                };
+                for c in &t.contents {
+                    if matches!(c.content_type, ContentType::Program | ContentType::Data) {
+                        cid_roles.entry(c.content_id_hex()).or_insert(role);
+                    }
+                }
+            }
+
             let mut jobs = Vec::new();
             for (cid, container_path, offset, len) in to_decompress {
                 let nca_path = wd.join(format!("{cid}.nca"));
@@ -782,32 +883,69 @@ where
                     log(format!("Skipping already-decompressed {cid}.ncz"));
                     nca_sources.insert(cid, NcaSource::File(nca_path));
                 } else {
-                    log(format!("Decompressing {cid}.ncz..."));
-                    jobs.push((cid, container_path, offset, len, nca_path, done_key));
+                    let role = cid_roles.get(&cid).copied().unwrap_or("Content");
+                    jobs.push((cid, role, container_path, offset, len, nca_path, done_key));
                 }
             }
 
             if !jobs.is_empty() {
+                let mut role_counts: HashMap<&'static str, usize> = HashMap::new();
+                for (_, role, _, _, _, _, _) in &jobs {
+                    *role_counts.entry(*role).or_insert(0) += 1;
+                }
+                let display_names: Vec<String> = jobs
+                    .iter()
+                    .map(|(cid, role, _, _, _, _, _)| {
+                        if role_counts.get(role).copied().unwrap_or(0) > 1 {
+                            format!("{role} {}", &cid[..cid.len().min(8)])
+                        } else {
+                            (*role).to_string()
+                        }
+                    })
+                    .collect();
+
                 let ncz_workers = std::thread::available_parallelism()
                     .map(usize::from)
                     .unwrap_or(2)
                     .saturating_sub(2)
                     .clamp(1, 2)
                     .min(jobs.len());
+                if jobs.len() > 1 {
+                    log(format!(
+                        "[NCZ] Decompressing {} files ({ncz_workers} parallel)",
+                        jobs.len()
+                    ));
+                }
                 let next_job = AtomicUsize::new(0);
                 let aborted = AtomicBool::new(false);
                 let first_err: Mutex<Option<String>> = Mutex::new(None);
                 let completed_keys: Mutex<Vec<(String, PathBuf, String)>> = Mutex::new(Vec::new());
+                let initial_totals: Vec<(String, u64)> = jobs
+                    .iter()
+                    .zip(&display_names)
+                    .map(|((_, _, container_path, offset, len, _, _), label)| {
+                        let estimated = File::open(container_path)
+                            .ok()
+                            .and_then(|file| SubReader::new(file, *offset, *len).ok())
+                            .and_then(|sub| peek_ncz_decompressed_size(sub, Some(*len)).ok())
+                            .unwrap_or(*len);
+                        (label.clone(), estimated)
+                    })
+                    .collect();
+                let prog_state = Mutex::new(NczProgressState::new(initial_totals));
+                progress(prog_state.lock().unwrap().snapshot());
 
                 std::thread::scope(|scope| {
+                    let (msg_tx, msg_rx) = mpsc::channel::<NczWorkerMsg>();
                     for _ in 0..ncz_workers {
                         let cancelled = cancelled.clone();
-                        let wd_ref = &wd;
                         let jobs_ref = &jobs;
                         let next_job_ref = &next_job;
                         let aborted_ref = &aborted;
                         let first_err_ref = &first_err;
                         let completed_ref = &completed_keys;
+                        let prog_state_ref = &prog_state;
+                        let msg_tx = msg_tx.clone();
                         scope.spawn(move || {
                             loop {
                                 if cancelled.load(Ordering::SeqCst)
@@ -825,32 +963,59 @@ where
                                 if idx >= jobs_ref.len() {
                                     return;
                                 }
-                                let (cid, container_path, offset, len, nca_path, done_key) =
+                                let (cid, role, container_path, offset, len, nca_path, done_key) =
                                     &jobs_ref[idx];
+                                let _ = msg_tx.send(NczWorkerMsg::Log(format!(
+                                    "  Decompressing {role} ({cid}.ncz, {})...",
+                                    format_size(*len)
+                                )));
                                 let res: Result<(), String> = (|| {
-                                    let ncz_tmp = wd_ref.join(format!("{cid}.ncz"));
+                                    let file = File::open(container_path).map_err(|e| {
+                                        format!("Failed to open {}: {e}", container_path.display())
+                                    })?;
+                                    let sub = SubReader::new(file, *offset, *len)
+                                        .map_err(|e| format!("Failed to slice {cid}.ncz: {e}"))?;
                                     {
-                                        let file = File::open(container_path).map_err(|e| {
-                                            format!(
-                                                "Failed to open {}: {e}",
-                                                container_path.display()
-                                            )
-                                        })?;
-                                        let mut sub =
-                                            SubReader::new(file, *offset, *len).map_err(|e| {
-                                                format!("Failed to slice {cid}.ncz: {e}")
-                                            })?;
-                                        let mut out_f = File::create(&ncz_tmp).map_err(|e| {
-                                            format!("Failed to create temp NCZ {cid}: {e}")
-                                        })?;
-                                        std::io::copy(&mut sub, &mut out_f).map_err(|e| {
-                                            format!("Failed to copy temp NCZ {cid}: {e}")
-                                        })?;
+                                        let ev = {
+                                            let mut st = prog_state_ref.lock().unwrap();
+                                            st.jobs[idx].phase = NczJobPhase::Decompressing;
+                                            st.snapshot()
+                                        };
+                                        let _ = msg_tx.send(NczWorkerMsg::Progress(ev));
                                     }
-                                    let decomp =
-                                        decompress_ncz(&ncz_tmp, nca_path, &cancelled, |_, _| {});
-                                    let _ = fs::remove_file(&ncz_tmp);
-                                    decomp.map(|_| ())
+
+                                    let mut last_emit = Instant::now();
+                                    let out_size = decompress_ncz_reader(
+                                        sub,
+                                        Some(*len),
+                                        nca_path,
+                                        &cancelled,
+                                        |done, total| {
+                                            if last_emit.elapsed() >= NCZ_PROGRESS_INTERVAL {
+                                                let ev = {
+                                                    let mut st = prog_state_ref.lock().unwrap();
+                                                    st.jobs[idx].decomp_done = done;
+                                                    st.jobs[idx].decomp_total = total.max(done);
+                                                    st.snapshot()
+                                                };
+                                                let _ = msg_tx.send(NczWorkerMsg::Progress(ev));
+                                                last_emit = Instant::now();
+                                            }
+                                        },
+                                    )?;
+                                    let ev = {
+                                        let mut st = prog_state_ref.lock().unwrap();
+                                        st.jobs[idx].phase = NczJobPhase::Done;
+                                        st.jobs[idx].decomp_done = out_size;
+                                        st.jobs[idx].decomp_total = out_size;
+                                        st.snapshot()
+                                    };
+                                    let _ = msg_tx.send(NczWorkerMsg::Progress(ev));
+                                    let _ = msg_tx.send(NczWorkerMsg::Log(format!(
+                                        "  Decompressed {role} ({cid}.ncz) -> {}",
+                                        format_size(out_size)
+                                    )));
+                                    Ok(())
                                 })();
                                 match res {
                                     Ok(()) => {
@@ -871,6 +1036,13 @@ where
                                 }
                             }
                         });
+                    }
+                    drop(msg_tx);
+                    for msg in msg_rx {
+                        match msg {
+                            NczWorkerMsg::Progress(ev) => progress(ev),
+                            NczWorkerMsg::Log(line) => log(line),
+                        }
                     }
                 });
 
@@ -1183,4 +1355,50 @@ where
         out_dir.display()
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ncz_progress_state_transitions() {
+        let mut st = NczProgressState::new(vec![
+            ("Base".to_string(), 100),
+            ("Update".to_string(), 200),
+        ]);
+
+        let ev = st.snapshot();
+        assert_eq!(ev.stage, "Decompressing NCZ (1/2)");
+        assert_eq!(ev.byte_progress, Some((0, 300)));
+        assert_eq!(ev.current, "");
+
+        st.jobs[0].phase = NczJobPhase::Decompressing;
+        st.jobs[0].decomp_done = 100;
+        st.jobs[0].decomp_total = 400;
+        st.jobs[1].phase = NczJobPhase::Decompressing;
+        st.jobs[1].decomp_done = 100;
+        st.jobs[1].decomp_total = 500;
+        let ev = st.snapshot();
+        assert_eq!(ev.stage, "Decompressing NCZ (1/2)");
+        assert_eq!(ev.byte_progress, Some((200, 900)));
+        assert_eq!(ev.current, "Base (25%) · Update (20%)");
+
+        st.jobs[1].phase = NczJobPhase::Done;
+        st.jobs[1].decomp_done = 500;
+        st.jobs[1].decomp_total = 500;
+        let ev = st.snapshot();
+        assert_eq!(ev.stage, "Decompressing NCZ (2/2)");
+        assert_eq!(ev.byte_progress, Some((600, 900)));
+        assert_eq!(ev.current, "Base (25%)");
+
+        st.jobs[0].phase = NczJobPhase::Done;
+        st.jobs[0].decomp_done = 400;
+        st.jobs[0].decomp_total = 400;
+        let ev = st.snapshot();
+        assert_eq!(ev.stage, "Decompressing NCZ (2/2)");
+        assert_eq!(ev.byte_progress, Some((900, 900)));
+        assert_eq!(ev.percentage(), Some(100.0));
+        assert_eq!(ev.current, "");
+    }
 }

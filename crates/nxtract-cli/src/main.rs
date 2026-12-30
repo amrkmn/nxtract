@@ -911,8 +911,20 @@ fn cmd_status(output: &Path, inputs: &[PathBuf]) -> Result<(), String> {
 }
 
 fn make_progress_printer(quiet: bool, bar: Option<ProgressBar>) -> impl FnMut(ProgressEvent) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BarMode {
+        Spinner,
+        Files,
+        Bytes,
+    }
+
     let bar_style = ProgressStyle::with_template(
         "[{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} ({percent}%) {msg}",
+    )
+    .unwrap()
+    .progress_chars("=> ");
+    let byte_bar_style = ProgressStyle::with_template(
+        "[{elapsed_precise}] [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({percent}%) {msg}",
     )
     .unwrap()
     .progress_chars("=> ");
@@ -921,19 +933,36 @@ fn make_progress_printer(quiet: bool, bar: Option<ProgressBar>) -> impl FnMut(Pr
 
     let mut last_stage = String::new();
     let mut last_pct: Option<i64> = None;
-    let mut is_bar_mode = false;
+    let mut bar_mode = BarMode::Spinner;
 
     move |event: ProgressEvent| {
         if quiet {
             return;
         }
         if let Some(ref pb) = bar {
+            if let Some((done, total)) = event.byte_progress
+                && total > 0
+            {
+                if bar_mode != BarMode::Bytes {
+                    pb.set_style(byte_bar_style.clone());
+                    pb.disable_steady_tick();
+                    bar_mode = BarMode::Bytes;
+                }
+                pb.set_length(total);
+                pb.set_position(done.min(total));
+                if event.current.is_empty() {
+                    pb.set_message(event.stage);
+                } else {
+                    pb.set_message(format!("{} — {}", event.stage, event.current));
+                }
+                return;
+            }
             match event.total {
                 Some(total) if total > 0 => {
-                    if !is_bar_mode {
+                    if bar_mode != BarMode::Files {
                         pb.set_style(bar_style.clone());
                         pb.disable_steady_tick();
-                        is_bar_mode = true;
+                        bar_mode = BarMode::Files;
                     }
                     pb.set_length(total as u64);
                     pb.set_position(event.completed as u64);
@@ -944,10 +973,10 @@ fn make_progress_printer(quiet: bool, bar: Option<ProgressBar>) -> impl FnMut(Pr
                     }
                 }
                 _ => {
-                    if is_bar_mode {
+                    if bar_mode != BarMode::Spinner {
                         pb.set_style(spinner_style.clone());
                         pb.enable_steady_tick(Duration::from_millis(100));
-                        is_bar_mode = false;
+                        bar_mode = BarMode::Spinner;
                     }
                     pb.set_message(event.stage);
                     pb.tick();
@@ -972,7 +1001,16 @@ fn make_progress_printer(quiet: bool, bar: Option<ProgressBar>) -> impl FnMut(Pr
         }
         last_stage.clone_from(&event.stage);
         last_pct = pct_bucket;
-        if let (Some(total), Some(pct)) = (event.total, event.percentage()) {
+        if let (Some((done, total)), Some(pct)) = (event.byte_progress, event.percentage())
+            && total > 0
+        {
+            eprintln!(
+                "[{pct:5.1}%] {} ({} / {})",
+                event.stage,
+                format_bytes(done),
+                format_bytes(total)
+            );
+        } else if let (Some(total), Some(pct)) = (event.total, event.percentage()) {
             eprintln!(
                 "[{pct:5.1}%] {} ({}/{})",
                 event.stage, event.completed, total

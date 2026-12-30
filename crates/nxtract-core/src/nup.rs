@@ -1167,10 +1167,29 @@ where
                     *completed_files,
                     total_files,
                     &rel_path,
-                    file_node.size,
+                    0,
                 ));
             }
-            extract_file(reader, file_node, &out_path, verify_hashes, cancelled, buf)?;
+            extract_file(
+                reader,
+                file_node,
+                &out_path,
+                verify_hashes,
+                cancelled,
+                buf,
+                |written| {
+                    if last_progress.elapsed() >= Duration::from_millis(50) {
+                        *last_progress = Instant::now();
+                        progress(ProgressEvent::determinate(
+                            stage,
+                            *completed_files,
+                            total_files,
+                            &rel_path,
+                            written,
+                        ));
+                    }
+                },
+            )?;
             *completed_files += 1;
             part.done_files += 1;
             part.done_bytes = part.done_bytes.saturating_add(file_node.size);
@@ -1211,13 +1230,14 @@ where
     Ok(())
 }
 
-fn extract_file(
+fn extract_file<F: FnMut(u64)>(
     reader: &mut File,
     node: &FileNode,
     out_path: &Path,
     verify_hashes: bool,
     cancelled: &AtomicBool,
     buf: &mut [u8],
+    mut on_bytes: F,
 ) -> Result<(), String> {
     if node.size == 0 {
         let f = File::create(out_path)
@@ -1261,6 +1281,7 @@ fn extract_file(
                 }
                 remaining -= to_read as u64;
                 total_written += to_read as u64;
+                on_bytes(total_written);
             }
             total_written
         }
@@ -1294,6 +1315,7 @@ fn extract_file(
                 if let Some(ref mut h) = hasher {
                     h.update(&buf[..n]);
                 }
+                on_bytes(total_written);
             }
             total_written
         }

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,7 @@ pub const NCA_HEADER_SIZE: usize = 0x4000;
 const NCZ_SECTN_MAGIC: &[u8; 8] = b"NCZSECTN";
 const NCZ_BLOCK_MAGIC: &[u8; 8] = b"NCZBLOCK";
 const CHUNK_SIZE: usize = 256 * 1024;
+const BULK_DECOMPRESS_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct NczSection {
@@ -162,6 +163,7 @@ struct SectionEncryptWriter<W: Write> {
     sections: Vec<NczSection>,
     section_idx: usize,
     pos: u64,
+    active_cipher: Option<(usize, Aes128Ctr)>,
 }
 
 impl<W: Write> SectionEncryptWriter<W> {
@@ -171,6 +173,7 @@ impl<W: Write> SectionEncryptWriter<W> {
             sections,
             section_idx: 0,
             pos: NCA_HEADER_SIZE as u64,
+            active_cipher: None,
         }
     }
 
@@ -214,15 +217,21 @@ impl<W: Write> SectionEncryptWriter<W> {
 
             // cryptoType 3 (AES-CTR) and 4 (AES-CTR + BKTR) require AES-128-CTR re-encryption.
             if sec.crypto_type == 3 || sec.crypto_type == 4 {
-                let mut iv = [0u8; 16];
-                iv[..8].copy_from_slice(&sec.crypto_counter[..8]);
-                iv[8..16].copy_from_slice(&(self.pos >> 4).to_be_bytes());
-                let mut cipher = Aes128Ctr::new((&sec.crypto_key).into(), (&iv).into());
-                let sub = (self.pos & 0xf) as usize;
-                if sub != 0 {
-                    cipher.seek(sub);
+                let need_init = !matches!(self.active_cipher, Some((idx, _)) if idx == self.section_idx);
+                if need_init {
+                    let mut iv = [0u8; 16];
+                    iv[..8].copy_from_slice(&sec.crypto_counter[..8]);
+                    iv[8..16].copy_from_slice(&(self.pos >> 4).to_be_bytes());
+                    let mut cipher = Aes128Ctr::new((&sec.crypto_key).into(), (&iv).into());
+                    let sub = (self.pos & 0xf) as usize;
+                    if sub != 0 {
+                        cipher.seek(sub);
+                    }
+                    self.active_cipher = Some((self.section_idx, cipher));
                 }
-                cipher.apply_keystream(slice);
+                if let Some((_, ref mut cipher)) = self.active_cipher {
+                    cipher.apply_keystream(slice);
+                }
             }
 
             self.writer
@@ -247,7 +256,7 @@ pub fn decompress_ncz<F>(
     ncz_path: &Path,
     nca_path: &Path,
     cancelled: &Arc<AtomicBool>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<u64, String>
 where
     F: FnMut(u64, u64),
@@ -255,15 +264,29 @@ where
     let input_file =
         File::open(ncz_path).map_err(|e| format!("Failed to open {}: {e}", ncz_path.display()))?;
     let input_len = input_file.metadata().ok().map(|m| m.len());
-    let mut reader = BufReader::with_capacity(CHUNK_SIZE, input_file);
+    decompress_ncz_reader(input_file, input_len, nca_path, cancelled, on_progress)
+}
 
+struct ParsedNczHeader {
+    header: Vec<u8>,
+    sections: Vec<NczSection>,
+    expected_total: u64,
+    peek: [u8; 8],
+    peek_len: usize,
+    block_hdr: Option<NczBlockHeader>,
+}
+
+fn parse_ncz_header<R: Read>(
+    reader: &mut R,
+    input_len: Option<u64>,
+) -> Result<ParsedNczHeader, String> {
     let mut header = vec![0u8; NCA_HEADER_SIZE];
     reader
         .read_exact(&mut header)
-        .map_err(|e| format!("Failed to read NCA header from {}: {e}", ncz_path.display()))?;
+        .map_err(|e| format!("Failed to read NCA header from NCZ stream: {e}"))?;
 
-    let sections = parse_sections(&mut reader)?;
-    let expected_total: u64 = sections
+    let sections = parse_sections(reader)?;
+    let section_end: u64 = sections
         .iter()
         .map(|s| s.offset.saturating_add(s.size))
         .max()
@@ -281,16 +304,63 @@ where
         }
     }
 
-    let block_hdr = if peek_len == 8 && &peek == NCZ_BLOCK_MAGIC {
+    let (block_hdr, expected_total) = if peek_len == 8 && &peek == NCZ_BLOCK_MAGIC {
         let bytes_consumed = (NCA_HEADER_SIZE as u64)
             .saturating_add(16)
             .saturating_add((sections.len() as u64).saturating_mul(64))
             .saturating_add(8);
         let remaining_after_magic = input_len.map(|len| len.saturating_sub(bytes_consumed));
-        Some(parse_block_header(&mut reader, remaining_after_magic)?)
+        let hdr = parse_block_header(reader, remaining_after_magic)?;
+        let total_size = (NCA_HEADER_SIZE as u64)
+            .checked_add(hdr.decompressed_size)
+            .ok_or_else(|| "NCZBLOCK decompressed size overflow".to_string())?;
+        (Some(hdr), total_size)
     } else {
-        None
+        (None, section_end)
     };
+
+    Ok(ParsedNczHeader {
+        header,
+        sections,
+        expected_total,
+        peek,
+        peek_len,
+        block_hdr,
+    })
+}
+
+/// Peeks an `.ncz` stream's headers to determine its expected decompressed `.nca` size.
+pub fn peek_ncz_decompressed_size<R: Read>(
+    reader: R,
+    input_len: Option<u64>,
+) -> Result<u64, String> {
+    let mut reader = BufReader::new(reader);
+    let parsed = parse_ncz_header(&mut reader, input_len)?;
+    Ok(parsed.expected_total)
+}
+
+/// Streams and decompresses a `.ncz` payload directly from `reader` into `nca_path`
+/// without requiring an intermediate `.ncz` file on disk.
+pub fn decompress_ncz_reader<R, F>(
+    reader: R,
+    input_len: Option<u64>,
+    nca_path: &Path,
+    cancelled: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    R: Read,
+    F: FnMut(u64, u64),
+{
+    let mut reader = BufReader::with_capacity(CHUNK_SIZE, reader);
+    let ParsedNczHeader {
+        header,
+        sections,
+        expected_total,
+        peek,
+        peek_len,
+        block_hdr,
+    } = parse_ncz_header(&mut reader, input_len)?;
 
     let output_file = File::create(nca_path)
         .map_err(|e| format!("Failed to create {}: {e}", nca_path.display()))?;
@@ -302,15 +372,12 @@ where
             .map_err(|e| format!("Failed to write NCA header to {}: {e}", nca_path.display()))?;
 
         if let Some(ref hdr) = block_hdr {
-            let total_size = (NCA_HEADER_SIZE as u64)
-                .checked_add(hdr.decompressed_size)
-                .ok_or_else(|| "NCZBLOCK decompressed size overflow".to_string())?;
             decompress_blocks(
                 &mut reader,
                 writer,
                 sections,
                 hdr,
-                total_size,
+                expected_total,
                 cancelled,
                 &mut on_progress,
             )
@@ -365,7 +432,7 @@ fn decompress_solid<R: Read, W: Write, F: FnMut(u64, u64)>(
     Ok(enc_writer.pos)
 }
 
-fn decompress_blocks<R: Read, W: Write, F: FnMut(u64, u64)>(
+fn decompress_blocks<R: BufRead, W: Write, F: FnMut(u64, u64)>(
     reader: &mut R,
     writer: W,
     sections: Vec<NczSection>,
@@ -381,47 +448,134 @@ fn decompress_blocks<R: Read, W: Write, F: FnMut(u64, u64)>(
     let mut remaining = block_hdr.decompressed_size;
     let mut compressed_buf = Vec::new();
     let mut decompressed_buf = Vec::new();
+    let mut stream_buf = Vec::new();
+    let mut decompressor = zstd::bulk::Decompressor::new()
+        .map_err(|e| format!("Failed to initialize zstd decompressor for NCZBLOCK: {e}"))?;
 
     for (idx, &comp_size_u32) in block_hdr.compressed_block_sizes.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
             return Err("Cancelled. Partial output and working files were retained.".to_string());
         }
-        let comp_size = comp_size_u32 as usize;
+        let comp_size_u64 = u64::from(comp_size_u32);
         let expected_decomp_u64 = remaining.min(block_size);
-        let expected_decomp = usize::try_from(expected_decomp_u64)
-            .map_err(|_| format!("NCZBLOCK {idx} size exceeds addressable memory"))?;
-        if expected_decomp == 0 {
+        if expected_decomp_u64 == 0 {
             break;
         }
-        if comp_size > expected_decomp {
+        if comp_size_u64 > expected_decomp_u64 {
             return Err(format!(
-                "Invalid NCZBLOCK {idx}: compressed size ({comp_size}) exceeds block size ({expected_decomp})"
+                "Invalid NCZBLOCK {idx}: compressed size ({comp_size_u64}) exceeds block size ({expected_decomp_u64})"
             ));
         }
 
-        compressed_buf.resize(comp_size, 0);
-        reader
-            .read_exact(&mut compressed_buf)
-            .map_err(|e| format!("Truncated NCZBLOCK {idx}: {e}"))?;
+        if expected_decomp_u64 <= BULK_DECOMPRESS_LIMIT as u64 {
+            let comp_size = comp_size_u64 as usize;
+            let expected_decomp = expected_decomp_u64 as usize;
 
-        if comp_size < expected_decomp {
-            decompressed_buf.clear();
-            let dec = zstd::stream::read::Decoder::new(&compressed_buf[..])
-                .map_err(|e| format!("Failed to decode NCZBLOCK {idx}: {e}"))?;
-            let max_read = expected_decomp_u64.saturating_add(1);
-            dec.take(max_read)
-                .read_to_end(&mut decompressed_buf)
-                .map_err(|e| format!("Failed decompressing NCZBLOCK {idx}: {e}"))?;
-            if decompressed_buf.len() != expected_decomp {
-                return Err(format!(
-                    "NCZBLOCK {idx} size mismatch: expected {expected_decomp}, got {}",
-                    decompressed_buf.len()
-                ));
+            if compressed_buf.len() < comp_size {
+                compressed_buf
+                    .try_reserve(comp_size - compressed_buf.len())
+                    .map_err(|e| {
+                        format!("Failed to allocate compressed buffer for NCZBLOCK {idx}: {e}")
+                    })?;
             }
-            enc_writer.write_decompressed(&mut decompressed_buf)?;
+            compressed_buf.resize(comp_size, 0);
+            reader
+                .read_exact(&mut compressed_buf)
+                .map_err(|e| format!("Truncated NCZBLOCK {idx}: {e}"))?;
+
+            if comp_size < expected_decomp {
+                if decompressed_buf.len() < expected_decomp {
+                    decompressed_buf
+                        .try_reserve(expected_decomp - decompressed_buf.len())
+                        .map_err(|e| {
+                            format!("Failed to allocate buffer for NCZBLOCK {idx}: {e}")
+                        })?;
+                    decompressed_buf.resize(expected_decomp, 0);
+                }
+                let actual_len = decompressor
+                    .decompress_to_buffer(&compressed_buf, &mut decompressed_buf[..expected_decomp])
+                    .map_err(|e| {
+                        format!("Failed decompressing NCZBLOCK {idx} (size mismatch or corrupt stream): {e}")
+                    })?;
+                if actual_len != expected_decomp {
+                    return Err(format!(
+                        "NCZBLOCK {idx} size mismatch: expected {expected_decomp}, got {actual_len}"
+                    ));
+                }
+                enc_writer.write_decompressed(&mut decompressed_buf[..actual_len])?;
+            } else {
+                // Uncompressed fallback block stored raw as plaintext.
+                enc_writer.write_decompressed(&mut compressed_buf)?;
+            }
         } else {
-            // Uncompressed fallback block stored raw as plaintext.
-            enc_writer.write_decompressed(&mut compressed_buf)?;
+            // Stream oversized blocks (up to 4 GiB for exponent 32) without eager allocation.
+            if stream_buf.is_empty() {
+                stream_buf.resize(CHUNK_SIZE, 0);
+            }
+            if comp_size_u64 < expected_decomp_u64 {
+                let comp_reader = reader.by_ref().take(comp_size_u64);
+                let mut decoder =
+                    zstd::stream::read::Decoder::with_buffer(comp_reader).map_err(|e| {
+                        format!("Failed to initialize zstd decoder for NCZBLOCK {idx}: {e}")
+                    })?;
+                let mut actual_len = 0u64;
+                {
+                    let mut limited = (&mut decoder).take(expected_decomp_u64.saturating_add(1));
+                    loop {
+                        if cancelled.load(Ordering::SeqCst) {
+                            return Err(
+                                "Cancelled. Partial output and working files were retained."
+                                    .to_string(),
+                            );
+                        }
+                        let n = limited.read(&mut stream_buf).map_err(|e| {
+                            format!("Failed decompressing NCZBLOCK {idx} (size mismatch or corrupt stream): {e}")
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        actual_len = actual_len.saturating_add(n as u64);
+                        if actual_len > expected_decomp_u64 {
+                            return Err(format!(
+                                "NCZBLOCK {idx} size mismatch: decompressed data exceeds expected {expected_decomp_u64} bytes"
+                            ));
+                        }
+                        enc_writer.write_decompressed(&mut stream_buf[..n])?;
+                    }
+                }
+                if actual_len != expected_decomp_u64 {
+                    return Err(format!(
+                        "NCZBLOCK {idx} size mismatch: expected {expected_decomp_u64}, got {actual_len}"
+                    ));
+                }
+                let mut comp_reader = decoder.finish();
+                if comp_reader.limit() > 0 {
+                    io::copy(&mut comp_reader, &mut io::sink())
+                        .map_err(|e| format!("Truncated NCZBLOCK {idx}: {e}"))?;
+                }
+            } else {
+                let mut raw_reader = reader.by_ref().take(expected_decomp_u64);
+                let mut actual_len = 0u64;
+                loop {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(
+                            "Cancelled. Partial output and working files were retained."
+                                .to_string(),
+                        );
+                    }
+                    let n = raw_reader
+                        .read(&mut stream_buf)
+                        .map_err(|e| format!("Truncated NCZBLOCK {idx}: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    actual_len = actual_len.saturating_add(n as u64);
+                    enc_writer.write_decompressed(&mut stream_buf[..n])?;
+                }
+                if actual_len != expected_decomp_u64 {
+                    return Err(format!("Truncated NCZBLOCK {idx}: unexpected EOF"));
+                }
+            }
         }
 
         remaining -= expected_decomp_u64;
@@ -697,6 +851,156 @@ mod tests {
         assert!(
             !nca_bomb.exists(),
             "partial output must be removed on oversized block"
+        );
+    }
+
+    #[test]
+    fn test_decompress_huge_exponent_malformed_block_fails_without_oom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let header = vec![0xFFu8; NCA_HEADER_SIZE];
+        let four_gib = 1u64 << 32;
+        let sections = vec![NczSection {
+            offset: NCA_HEADER_SIZE as u64,
+            size: four_gib,
+            crypto_type: 1,
+            crypto_key: [0u8; 16],
+            crypto_counter: [0u8; 16],
+        }];
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        // Corrupt tiny payload with block_size_exponent = 32 (4 GiB block).
+        let ncz_corrupt = tmp.path().join("exp32_corrupt.ncz");
+        let nca_corrupt = tmp.path().join("exp32_corrupt.nca");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&build_section_bytes(&sections));
+        bytes.extend_from_slice(NCZ_BLOCK_MAGIC);
+        bytes.extend_from_slice(&[2u8, 1u8, 0u8, 32u8]);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&four_gib.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        fs::write(&ncz_corrupt, &bytes).unwrap();
+        assert!(decompress_ncz(&ncz_corrupt, &nca_corrupt, &cancelled, |_, _| {}).is_err());
+        assert!(!nca_corrupt.exists());
+
+        // Valid small zstd frame shorter than declared 4 GiB block.
+        let ncz_short = tmp.path().join("exp32_short.ncz");
+        let nca_short = tmp.path().join("exp32_short.nca");
+        let small_comp = zstd::bulk::compress(&vec![0u8; 16 * 1024], 1).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&build_section_bytes(&sections));
+        bytes.extend_from_slice(NCZ_BLOCK_MAGIC);
+        bytes.extend_from_slice(&[2u8, 1u8, 0u8, 32u8]);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&four_gib.to_le_bytes());
+        bytes.extend_from_slice(&(small_comp.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&small_comp);
+        fs::write(&ncz_short, &bytes).unwrap();
+        let err = decompress_ncz(&ncz_short, &nca_short, &cancelled, |_, _| {}).unwrap_err();
+        assert!(err.contains("size mismatch"), "got: {err}");
+        assert!(!nca_short.exists());
+
+        // Declared compressed block size of u32::MAX on a tiny file.
+        let ncz_huge_comp = tmp.path().join("exp32_huge_comp.ncz");
+        let nca_huge_comp = tmp.path().join("exp32_huge_comp.nca");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&build_section_bytes(&sections));
+        bytes.extend_from_slice(NCZ_BLOCK_MAGIC);
+        bytes.extend_from_slice(&[2u8, 1u8, 0u8, 32u8]);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&four_gib.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        fs::write(&ncz_huge_comp, &bytes).unwrap();
+        assert!(decompress_ncz(&ncz_huge_comp, &nca_huge_comp, &cancelled, |_, _| {}).is_err());
+        assert!(!nca_huge_comp.exists());
+    }
+
+    #[test]
+    fn test_peek_ncz_decompressed_size() {
+        let header = vec![0xAAu8; NCA_HEADER_SIZE];
+
+        // Solid NCZ with two sections.
+        let solid_sections = vec![
+            NczSection {
+                offset: NCA_HEADER_SIZE as u64,
+                size: 0x2000,
+                crypto_type: 1,
+                crypto_key: [0u8; 16],
+                crypto_counter: [0u8; 16],
+            },
+            NczSection {
+                offset: NCA_HEADER_SIZE as u64 + 0x2000,
+                size: 0x1500,
+                crypto_type: 3,
+                crypto_key: [0u8; 16],
+                crypto_counter: [0u8; 16],
+            },
+        ];
+        let mut solid = Vec::new();
+        solid.extend_from_slice(&header);
+        solid.extend_from_slice(&build_section_bytes(&solid_sections));
+        solid.extend_from_slice(&zstd::bulk::compress(b"hello", 1).unwrap());
+        let expected_solid = NCA_HEADER_SIZE as u64 + 0x3500;
+        assert_eq!(
+            peek_ncz_decompressed_size(io::Cursor::new(&solid), Some(solid.len() as u64)).unwrap(),
+            expected_solid
+        );
+
+        // Solid NCZ with no sections falls back to NCA_HEADER_SIZE.
+        let mut empty_solid = Vec::new();
+        empty_solid.extend_from_slice(&header);
+        empty_solid.extend_from_slice(&build_section_bytes(&[]));
+        assert_eq!(
+            peek_ncz_decompressed_size(
+                io::Cursor::new(&empty_solid),
+                Some(empty_solid.len() as u64)
+            )
+            .unwrap(),
+            NCA_HEADER_SIZE as u64
+        );
+
+        // NCZBLOCK uses NCA_HEADER_SIZE + decompressed_size.
+        let block_body_size = 0x5000u64;
+        let block_sections = vec![NczSection {
+            offset: NCA_HEADER_SIZE as u64,
+            size: block_body_size,
+            crypto_type: 1,
+            crypto_key: [0u8; 16],
+            crypto_counter: [0u8; 16],
+        }];
+        let mut block = Vec::new();
+        block.extend_from_slice(&header);
+        block.extend_from_slice(&build_section_bytes(&block_sections));
+        block.extend_from_slice(NCZ_BLOCK_MAGIC);
+        block.extend_from_slice(&[2u8, 1u8, 0u8, 14u8]);
+        block.extend_from_slice(&2u32.to_le_bytes());
+        block.extend_from_slice(&block_body_size.to_le_bytes());
+        block.extend_from_slice(&10u32.to_le_bytes());
+        block.extend_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            peek_ncz_decompressed_size(io::Cursor::new(&block), Some(block.len() as u64)).unwrap(),
+            NCA_HEADER_SIZE as u64 + block_body_size
+        );
+
+        // Invalid magic fails cleanly.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&header);
+        bad.extend_from_slice(b"BADMAGIC");
+        assert!(peek_ncz_decompressed_size(io::Cursor::new(&bad), Some(bad.len() as u64)).is_err());
+
+        // Truncated NCZBLOCK header fails cleanly.
+        let mut bad_block = Vec::new();
+        bad_block.extend_from_slice(&header);
+        bad_block.extend_from_slice(&build_section_bytes(&block_sections));
+        bad_block.extend_from_slice(NCZ_BLOCK_MAGIC);
+        bad_block.extend_from_slice(&[2u8, 1u8]);
+        assert!(
+            peek_ncz_decompressed_size(io::Cursor::new(&bad_block), Some(bad_block.len() as u64))
+                .is_err()
         );
     }
 }

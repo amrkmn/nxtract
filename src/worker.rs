@@ -12,7 +12,7 @@ use nxtract_core::extractor::{
 };
 
 use crate::dialogs::open_notice_dialog;
-use crate::ui::{analyze_nsp_entries, format_duration_secs, format_title_version};
+use crate::ui::{analyze_nsp_entries, format_bytes, format_duration_secs, format_title_version};
 use crate::{AppScreen, UnpackerApp};
 
 #[derive(Clone)]
@@ -301,6 +301,29 @@ impl UnpackerApp {
             && stage >= self.current_stage
         {
             self.current_stage = stage;
+        }
+
+        if let Some((done, total)) = event.byte_progress {
+            if total == 0 {
+                self.indeterminate = true;
+                self.progress_value = 0.0;
+                self.percent_text = "…".to_string();
+                self.stage_title = event.stage;
+                self.stage_detail = event.current;
+                return;
+            }
+            self.indeterminate = false;
+            let pct = event.percentage().unwrap_or(0.0);
+            self.progress_value = pct as f32;
+            self.percent_text = format!("{pct:.0}%");
+            self.stage_title = event.stage;
+            let bytes_text = format!("{} of {}", format_bytes(done), format_bytes(total));
+            if event.current.is_empty() {
+                self.stage_detail = bytes_text;
+            } else {
+                self.stage_detail = format!("{bytes_text} · {}", event.current);
+            }
+            return;
         }
 
         let Some(total) = event.total else {

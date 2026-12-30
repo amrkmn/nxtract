@@ -235,6 +235,7 @@ impl<R: Read + Seek> RomFs<R> {
             total: Some(total_files),
             current: String::new(),
             current_bytes: 0,
+            byte_progress: None,
         });
 
         for file_idx in 0..total_files {
@@ -291,6 +292,7 @@ impl<R: Read + Seek> RomFs<R> {
                             total: Some(total_files),
                             current: current_name.clone(),
                             current_bytes: file_copied,
+                            byte_progress: None,
                         });
                         last_emit = Instant::now();
                     }
@@ -309,6 +311,7 @@ impl<R: Read + Seek> RomFs<R> {
             total: Some(total_files),
             current: String::new(),
             current_bytes: completed_bytes,
+            byte_progress: None,
         });
 
         Ok((total_files, completed_bytes))
@@ -388,6 +391,7 @@ where
         total: Some(total_files),
         current: String::new(),
         current_bytes: 0,
+        byte_progress: None,
     });
 
     if total_files == 0 {
@@ -513,6 +517,7 @@ where
                                         total: Some(total_files),
                                         current: entry.rel_path.to_string_lossy().into_owned(),
                                         current_bytes: file_copied,
+                                        byte_progress: None,
                                     }));
                                     last_emit = Instant::now();
                                 }
@@ -569,6 +574,7 @@ where
         total: Some(total_files),
         current: String::new(),
         current_bytes: total_copied,
+        byte_progress: None,
     });
 
     Ok((total_files, total_copied))
