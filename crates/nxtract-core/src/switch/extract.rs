@@ -13,9 +13,8 @@ use crate::extractor::{
     resolve_safe_work_dir, save_state,
 };
 use crate::ncz::{decompress_ncz_reader, peek_ncz_decompressed_size};
-use crate::nup::format_size;
-use crate::switch::cnmt::{Cnmt, ContentMetaType, ContentType};
-use crate::switch::io::SubReader;
+use crate::switch::cnmt::{Cnmt, CnmtContentEntry, ContentMetaType, ContentType};
+use crate::switch::io::{BoolErr, PartitionLog, StrErr, SubReader, format_size};
 use crate::switch::keys::KeySet;
 use crate::switch::nacp::Nacp;
 use crate::switch::nca::{EncryptionType, FsType, Nca};
@@ -25,237 +24,151 @@ use crate::switch::ticket::TitleKeyStore;
 use crate::switch::xci::Xci;
 use crate::switch::{FormatKind, detect_format};
 
-const PARALLEL_ROMFS_MIN_FILES: usize = 4;
-const PARALLEL_ROMFS_MIN_BYTES: u64 = 1024 * 1024;
-const VERBOSE_FILE_LIMIT: usize = 32;
+const PARALLEL_MIN_FILES: usize = 4;
+const PARALLEL_MIN_BYTES: u64 = 1024 * 1024;
 const NCZ_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NczJobPhase {
+enum NczPhase {
     Queued,
     Decompressing,
     Done,
 }
 
-enum NczWorkerMsg {
-    Progress(ProgressEvent),
-    Log(String),
-}
-
 struct NczJobProgress {
-    name: String,
-    phase: NczJobPhase,
-    decomp_done: u64,
-    decomp_total: u64,
+    label: String,
+    phase: NczPhase,
+    done: u64,
+    total: u64,
 }
 
-impl NczJobProgress {
-    fn active_summary(&self) -> Option<String> {
-        match self.phase {
-            NczJobPhase::Decompressing => {
-                let total = self.decomp_total.max(self.decomp_done).max(1);
-                let pct = (self.decomp_done.saturating_mul(100))
-                    .checked_div(total)
-                    .unwrap_or(0)
-                    .min(100);
-                Some(format!("{} ({pct}%)", self.name))
-            }
-            NczJobPhase::Queued | NczJobPhase::Done => None,
-        }
-    }
-}
-
-struct NczProgressState {
-    jobs: Vec<NczJobProgress>,
-}
+struct NczProgressState(Vec<NczJobProgress>);
 
 impl NczProgressState {
     fn new(jobs: Vec<(String, u64)>) -> Self {
-        Self {
-            jobs: jobs
-                .into_iter()
-                .map(|(name, compressed_len)| NczJobProgress {
-                    name,
-                    phase: NczJobPhase::Queued,
-                    decomp_done: 0,
-                    decomp_total: compressed_len,
+        Self(
+            jobs.into_iter()
+                .map(|(label, total)| NczJobProgress {
+                    label,
+                    phase: NczPhase::Queued,
+                    done: 0,
+                    total,
                 })
                 .collect(),
-        }
+        )
     }
 
     fn snapshot(&self) -> ProgressEvent {
-        let total_jobs = self.jobs.len();
+        let total_jobs = self.0.len();
         let done_jobs = self
-            .jobs
+            .0
             .iter()
-            .filter(|j| j.phase == NczJobPhase::Done)
+            .filter(|job| job.phase == NczPhase::Done)
             .count();
-        let active_summaries: Vec<String> = self
-            .jobs
+        let active: Vec<_> = self
+            .0
             .iter()
-            .filter_map(NczJobProgress::active_summary)
+            .filter(|job| job.phase == NczPhase::Decompressing)
+            .map(|job| {
+                let pct = job
+                    .done
+                    .saturating_mul(100)
+                    .checked_div(job.total.max(job.done).max(1))
+                    .unwrap_or(0)
+                    .min(100);
+                format!("{} ({pct}%)", job.label)
+            })
             .collect();
-        let current = active_summaries.join(" · ");
-        let current_job_num = done_jobs.saturating_add(1).min(total_jobs);
-        let decomp_done = self
-            .jobs
-            .iter()
-            .fold(0u64, |acc, j| acc.saturating_add(j.decomp_done));
-        let decomp_total = self.jobs.iter().fold(0u64, |acc, j| {
-            acc.saturating_add(j.decomp_total.max(j.decomp_done))
+        let (done_bytes, total_bytes) = self.0.iter().fold((0u64, 0u64), |(done, total), job| {
+            (done + job.done, total + job.total.max(job.done))
         });
         let stage = if total_jobs > 1 {
-            format!("Decompressing NCZ ({current_job_num}/{total_jobs})")
+            format!(
+                "Decompressing NCZ ({}/{total_jobs})",
+                done_jobs.saturating_add(1).min(total_jobs)
+            )
         } else {
-            "Decompressing NCZ".to_string()
+            "Decompressing NCZ".into()
         };
-        ProgressEvent::bytes(stage, decomp_done, decomp_total, current)
+        ProgressEvent::bytes(stage, done_bytes, total_bytes, active.join(" · "))
     }
 }
 
-struct PartitionLogState {
-    label: String,
-    total_files: usize,
+fn start_partition_log(
+    label: &str,
+    file_count: usize,
     total_bytes: u64,
-    next_percent_milestone: usize,
-    verbose_files: bool,
-}
-
-impl PartitionLogState {
-    fn start<L: FnMut(String)>(
-        label: impl Into<String>,
-        total_files: usize,
-        total_bytes: u64,
-        note: Option<&str>,
-        log: &mut L,
-    ) -> Self {
-        let label = label.into();
-        let note_suffix = note.map(|n| format!(", {n}")).unwrap_or_default();
-        log(format!(
-            "  [{label}] {total_files} {} ({}{note_suffix})",
-            if total_files == 1 { "file" } else { "files" },
-            format_size(total_bytes),
-        ));
-        Self {
-            label,
-            total_files,
-            total_bytes,
-            next_percent_milestone: 10,
-            verbose_files: total_files <= VERBOSE_FILE_LIMIT,
-        }
-    }
-
-    fn on_file<L: FnMut(String)>(
-        &mut self,
-        rel_path: &str,
-        file_size: u64,
-        done_files: usize,
-        done_bytes: u64,
-        log: &mut L,
-    ) {
-        if self.verbose_files {
-            let normalized = rel_path.replace('\\', "/");
-            let size_desc = if file_size == 0 {
-                "empty, 0 B".to_string()
-            } else {
-                format_size(file_size)
-            };
-            log(format!("    {}/{normalized} ({size_desc})", self.label));
-        } else if let Some(pct) = (done_files * 100).checked_div(self.total_files)
-            && pct >= self.next_percent_milestone
-            && self.next_percent_milestone < 100
-        {
-            log(format!(
-                "  [{}] {}% · {} / {} files ({} / {})",
-                self.label,
-                pct,
-                done_files,
-                self.total_files,
-                format_size(done_bytes),
-                format_size(self.total_bytes),
-            ));
-            self.next_percent_milestone = ((pct / 10) + 1) * 10;
-        }
-    }
-
-    fn finish<L: FnMut(String)>(&self, done_files: usize, done_bytes: u64, log: &mut L) {
-        if !self.verbose_files && self.total_files > 0 {
-            log(format!(
-                "  [{}] done · {} files ({})",
-                self.label,
-                done_files,
-                format_size(done_bytes),
-            ));
-        }
-    }
+    note: Option<&str>,
+    log: &mut impl FnMut(String),
+) -> PartitionLog {
+    let note_suffix = note.map_or(String::new(), |text| format!(", {text}"));
+    let unit = if file_count == 1 { "file" } else { "files" };
+    log(format!(
+        "  [{label}] {file_count} {unit} ({}{note_suffix})",
+        format_size(total_bytes)
+    ));
+    PartitionLog::new(label, file_count, total_bytes)
 }
 
 fn container_label(path: &Path, kind: FormatKind) -> &'static str {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("nsz") {
-            return "NSZ";
-        }
-        if ext.eq_ignore_ascii_case("xcz") {
-            return "XCZ";
-        }
-        if ext.eq_ignore_ascii_case("nsp") {
-            return "NSP";
-        }
-        if ext.eq_ignore_ascii_case("xci") {
-            return "XCI";
-        }
-    }
-    match kind {
-        FormatKind::Pfs0 => "NSP",
-        FormatKind::Xci => "XCI",
-        other => other.label(),
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("nsz") => "NSZ",
+        Some("xcz") => "XCZ",
+        Some("nsp") => "NSP",
+        Some("xci") => "XCI",
+        _ => match kind {
+            FormatKind::Pfs0 => "NSP",
+            FormatKind::Xci => "XCI",
+            other => other.label(),
+        },
     }
 }
 
 fn read_control_nacp(
     cnmt: &Cnmt,
-    nca_sources: &HashMap<String, NcaSource>,
+    sources: &HashMap<String, NcaSource>,
     keyset: &KeySet,
     title_keys: &TitleKeyStore,
 ) -> Option<Nacp> {
-    let cid = cnmt
+    let control_id = cnmt
         .contents
         .iter()
-        .find(|c| c.content_type == ContentType::Control)
-        .map(|c| c.content_id_hex())?;
-    let src = nca_sources.get(&cid)?;
-    let mut nca = Nca::open(src.open().ok()?, keyset, title_keys).ok()?;
+        .find(|entry| entry.content_type == ContentType::Control)?
+        .content_id_hex();
+    let mut nca = Nca::open(sources.get(&control_id)?.open().ok()?, keyset, title_keys).ok()?;
     let mut romfs = nca.open_romfs_section(0).ok()?;
-    let idx = romfs.files().iter().position(|f| {
-        f.rel_path
+    let file_idx = romfs.files().iter().position(|file| {
+        file.rel_path
             .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("control.nacp"))
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("control.nacp"))
     })?;
-    let mut sub = romfs.open_file(idx).ok()?;
     let mut buf = Vec::new();
-    sub.read_to_end(&mut buf).ok()?;
+    romfs.open_file(file_idx).ok()?.read_to_end(&mut buf).ok()?;
     Nacp::parse(&buf).ok()
 }
 
-fn format_nacp_meta_suffix(nacp: Option<&Nacp>) -> String {
+fn format_nacp_suffix(nacp: Option<&Nacp>) -> String {
     let Some(nacp) = nacp else {
         return String::new();
     };
     let mut parts = Vec::new();
-    if let Some((name, _)) = nacp.primary_title()
-        && !name.is_empty()
+    if let Some((title, _)) = nacp.primary_title()
+        && !title.is_empty()
     {
-        parts.push(name.to_string());
+        parts.push(title.to_string());
     }
     if !nacp.display_version.is_empty() {
-        let dv = &nacp.display_version;
-        if dv.starts_with('v') || dv.starts_with('V') {
-            parts.push(dv.clone());
+        parts.push(if nacp.display_version.starts_with(['v', 'V']) {
+            nacp.display_version.clone()
         } else {
-            parts.push(format!("v{dv}"));
-        }
+            format!("v{}", nacp.display_version)
+        });
     }
     if let Some((_, publisher)) = nacp.primary_title()
         && !publisher.is_empty()
@@ -270,7 +183,7 @@ fn format_nacp_meta_suffix(nacp: Option<&Nacp>) -> String {
 }
 
 #[derive(Serialize)]
-struct NativeExtractionEntry {
+struct NativeEntry {
     title_id: String,
     version: u32,
     kind: &'static str,
@@ -280,12 +193,10 @@ struct NativeExtractionEntry {
     status: Option<&'static str>,
 }
 
-/// Location of a content NCA: either a zero-copy byte range inside an `.nsp`/`.xci`,
-/// or a standalone file on disk (e.g. a decompressed `.ncz` temp file).
 #[derive(Debug, Clone)]
 enum NcaSource {
     Slice {
-        container_path: PathBuf,
+        path: PathBuf,
         offset: u64,
         len: u64,
     },
@@ -295,26 +206,14 @@ enum NcaSource {
 impl NcaSource {
     fn open(&self) -> Result<SubReader<File>, String> {
         match self {
-            Self::Slice {
-                container_path,
-                offset,
-                len,
-            } => {
-                let file = File::open(container_path)
-                    .map_err(|e| format!("Failed to open {}: {e}", container_path.display()))?;
-                SubReader::new(file, *offset, *len).map_err(|e| {
-                    format!("Failed to slice NCA in {}: {e}", container_path.display())
-                })
+            Self::Slice { path, offset, len } => {
+                SubReader::new(File::open(path).ctx("open container")?, *offset, *len)
+                    .ctx("slice NCA")
             }
             Self::File(path) => {
-                let file = File::open(path)
-                    .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-                let len = file
-                    .metadata()
-                    .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?
-                    .len();
-                SubReader::new(file, 0, len)
-                    .map_err(|e| format!("Failed to open {}: {e}", path.display()))
+                let file = File::open(path).ctx("open NCA")?;
+                let len = file.metadata().ctx("stat NCA")?.len();
+                SubReader::new(file, 0, len).ctx("open NCA")
             }
         }
     }
@@ -325,255 +224,227 @@ fn nca_content_id_from_name(name: &str) -> Option<(String, bool)> {
     if lower.ends_with(".cnmt.nca") || lower.ends_with(".cnmt.ncz") {
         return None;
     }
-    if let Some(stem) = lower.strip_suffix(".nca") {
-        Some((stem.to_string(), false))
-    } else {
-        lower
-            .strip_suffix(".ncz")
-            .map(|stem| (stem.to_string(), true))
-    }
+    lower
+        .strip_suffix(".nca")
+        .map(|id| (id.into(), false))
+        .or_else(|| lower.strip_suffix(".ncz").map(|id| (id.into(), true)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_standalone_romfs<L: FnMut(String), P: FnMut(ProgressEvent)>(
-    src: &NcaSource,
-    sec_idx: usize,
-    keyset: &KeySet,
-    title_keys: &TitleKeyStore,
-    romfs_dir: &Path,
+struct ExtractCtx<'a, L: FnMut(String), P: FnMut(ProgressEvent)> {
+    keyset: &'a KeySet,
+    title_keys: &'a TitleKeyStore,
+    cancelled: &'a AtomicBool,
+    log: &'a mut L,
+    on_progress: &'a mut P,
+}
+
+fn extract_romfs<L: FnMut(String), P: FnMut(ProgressEvent)>(
+    source: &NcaSource,
+    section_idx: usize,
+    base: Option<(&NcaSource, usize)>,
+    out_dir: &Path,
     stage: &str,
-    part_label: &str,
-    cancelled: &AtomicBool,
-    log: &mut L,
-    progress: &mut P,
+    label: &str,
+    ctx: &mut ExtractCtx<'_, L, P>,
 ) -> Result<(usize, u64), String> {
-    let mut nca = Nca::open(src.open()?, keyset, title_keys)?;
-    let comp_table = nca.read_compression_table(sec_idx)?;
-    let mut romfs = nca.open_romfs_section(sec_idx)?;
-    let total_files = romfs.files().len();
-    let total_bytes = romfs.total_bytes();
-    let mut part = PartitionLogState::start(part_label, total_files, total_bytes, None, log);
-    let (done_files, done_bytes) =
-        if total_files >= PARALLEL_ROMFS_MIN_FILES && total_bytes >= PARALLEL_ROMFS_MIN_BYTES {
-            let dirs = romfs.dirs().to_vec();
-            let files = romfs.files().to_vec();
+    let (keyset, title_keys) = (ctx.keyset, ctx.title_keys);
+    let (mut partition_log, result);
+    if let Some((base_src, base_sec)) = base {
+        let mut patch_nca = Nca::open(source.open()?, keyset, title_keys)?;
+        let (reloc, subsec) = patch_nca.read_bktr_tables(section_idx)?;
+        let mut base_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
+        let comp_table = patch_nca.read_patched_compression_table(
+            section_idx,
+            &mut base_nca,
+            base_sec,
+            reloc.clone(),
+            subsec.clone(),
+        )?;
+        let (dirs, files, total_bytes) = {
+            let romfs =
+                patch_nca.open_patched_romfs_section(section_idx, &mut base_nca, base_sec)?;
+            (
+                romfs.dirs().to_vec(),
+                romfs.files().to_vec(),
+                romfs.total_bytes(),
+            )
+        };
+        drop((base_nca, patch_nca));
+        partition_log = start_partition_log(
+            label,
+            files.len(),
+            total_bytes,
+            Some("BKTR patched"),
+            ctx.log,
+        );
+        let mut on_file = |rel: &str, size, _: usize, _: u64| {
+            partition_log.record(
+                &format!("{label}/{}", rel.replace('\\', "/")),
+                size,
+                false,
+                "",
+                ctx.log,
+            );
+        };
+        result = if files.len() >= PARALLEL_MIN_FILES && total_bytes >= PARALLEL_MIN_BYTES {
+            extract_romfs_entries_parallel_with_callback(
+                &dirs,
+                &files,
+                out_dir,
+                stage,
+                || {
+                    Nca::open(source.open()?, keyset, title_keys)?.into_patched_romfs_data(
+                        section_idx,
+                        Nca::open(base_src.open()?, keyset, title_keys)?,
+                        base_sec,
+                        reloc.clone(),
+                        subsec.clone(),
+                        comp_table.clone(),
+                    )
+                },
+                ctx.cancelled,
+                ctx.on_progress,
+                &mut on_file,
+            )?
+        } else {
+            let (mut patch_nca, mut base_nca) = (
+                Nca::open(source.open()?, keyset, title_keys)?,
+                Nca::open(base_src.open()?, keyset, title_keys)?,
+            );
+            patch_nca
+                .open_patched_romfs_section(section_idx, &mut base_nca, base_sec)?
+                .extract_all_with_callback(
+                    out_dir,
+                    stage,
+                    ctx.cancelled,
+                    ctx.on_progress,
+                    &mut on_file,
+                )?
+        };
+    } else {
+        let mut nca = Nca::open(source.open()?, keyset, title_keys)?;
+        let comp_table = nca.read_compression_table(section_idx)?;
+        let mut romfs = nca.open_romfs_section(section_idx)?;
+        let (file_count, total_bytes) = (romfs.files().len(), romfs.total_bytes());
+        partition_log = start_partition_log(label, file_count, total_bytes, None, ctx.log);
+        let mut on_file = |rel: &str, size, _: usize, _: u64| {
+            partition_log.record(
+                &format!("{label}/{}", rel.replace('\\', "/")),
+                size,
+                false,
+                "",
+                ctx.log,
+            );
+        };
+        result = if file_count >= PARALLEL_MIN_FILES && total_bytes >= PARALLEL_MIN_BYTES {
+            let (dirs, files) = (romfs.dirs().to_vec(), romfs.files().to_vec());
             drop(romfs);
             drop(nca);
             extract_romfs_entries_parallel_with_callback(
                 &dirs,
                 &files,
-                romfs_dir,
+                out_dir,
                 stage,
                 || {
-                    let worker_nca = Nca::open(src.open()?, keyset, title_keys)?;
-                    worker_nca.into_section_data_reader(sec_idx, comp_table.clone())
+                    Nca::open(source.open()?, keyset, title_keys)?
+                        .into_section_data_reader(section_idx, comp_table.clone())
                 },
-                cancelled,
-                progress,
-                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
+                ctx.cancelled,
+                ctx.on_progress,
+                &mut on_file,
             )?
         } else {
             romfs.extract_all_with_callback(
-                romfs_dir,
+                out_dir,
                 stage,
-                cancelled,
-                progress,
-                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
+                ctx.cancelled,
+                ctx.on_progress,
+                &mut on_file,
             )?
         };
-    part.finish(done_files, done_bytes, log);
-    Ok((done_files, done_bytes))
+    }
+    partition_log.finish("", ctx.log);
+    Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_patched_romfs<L: FnMut(String), P: FnMut(ProgressEvent)>(
-    patch_src: &NcaSource,
-    patch_idx: usize,
-    base_src: &NcaSource,
-    base_idx: usize,
-    keyset: &KeySet,
-    title_keys: &TitleKeyStore,
-    romfs_dir: &Path,
-    stage: &str,
-    part_label: &str,
-    cancelled: &AtomicBool,
-    log: &mut L,
-    progress: &mut P,
-) -> Result<(usize, u64), String> {
-    let mut patch_nca = Nca::open(patch_src.open()?, keyset, title_keys)?;
-    let (relocation, subsection) = patch_nca.read_bktr_tables(patch_idx)?;
-    let mut base_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
-    let comp_table = patch_nca.read_patched_compression_table(
-        patch_idx,
-        &mut base_nca,
-        base_idx,
-        relocation.clone(),
-        subsection.clone(),
-    )?;
-
-    let (dirs, files, total_bytes) = {
-        let romfs = patch_nca.open_patched_romfs_section(patch_idx, &mut base_nca, base_idx)?;
-        (
-            romfs.dirs().to_vec(),
-            romfs.files().to_vec(),
-            romfs.total_bytes(),
-        )
-    };
-    drop(base_nca);
-    drop(patch_nca);
-
-    let mut part = PartitionLogState::start(
-        part_label,
-        files.len(),
-        total_bytes,
-        Some("BKTR patched"),
-        log,
-    );
-    let (done_files, done_bytes) =
-        if files.len() >= PARALLEL_ROMFS_MIN_FILES && total_bytes >= PARALLEL_ROMFS_MIN_BYTES {
-            extract_romfs_entries_parallel_with_callback(
-                &dirs,
-                &files,
-                romfs_dir,
-                stage,
-                || {
-                    let w_patch = Nca::open(patch_src.open()?, keyset, title_keys)?;
-                    let w_base = Nca::open(base_src.open()?, keyset, title_keys)?;
-                    w_patch.into_patched_romfs_data(
-                        patch_idx,
-                        w_base,
-                        base_idx,
-                        relocation.clone(),
-                        subsection.clone(),
-                        comp_table.clone(),
-                    )
-                },
-                cancelled,
-                progress,
-                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
-            )?
-        } else {
-            let mut p_nca = Nca::open(patch_src.open()?, keyset, title_keys)?;
-            let mut b_nca = Nca::open(base_src.open()?, keyset, title_keys)?;
-            let mut romfs = p_nca.open_patched_romfs_section(patch_idx, &mut b_nca, base_idx)?;
-            romfs.extract_all_with_callback(
-                romfs_dir,
-                stage,
-                cancelled,
-                progress,
-                &mut |rel, sz, done, bytes| part.on_file(rel, sz, done, bytes, log),
-            )?
-        };
-    part.finish(done_files, done_bytes, log);
-    Ok((done_files, done_bytes))
-}
-
-/// Pure-Rust streaming extraction for `.nsp`, `.nsz`, `.xci`, and `.xcz` packages.
-///
-/// - Streams `.nsp` and `.xci` NCAs directly from their containers (zero temp NCA copies).
-/// - Uses multi-threaded RomFS extraction and parallel `.ncz` decompression.
-/// - Supports `STATE_VERSION = 3` atomic checkpointing and resume.
-pub fn extract_switch_packages_native<L, P>(
+pub fn extract_switch_packages_native<L: FnMut(String), P: FnMut(ProgressEvent)>(
     inputs: &[PathBuf],
     keys_path: &Path,
     out_dir: &Path,
     cancelled: Arc<AtomicBool>,
     log: &mut L,
     progress: &mut P,
-) -> Result<(), String>
-where
-    L: FnMut(String),
-    P: FnMut(ProgressEvent),
-{
-    if inputs.is_empty() {
-        return Err("Choose at least one .nsp, .nsz, .xci, or .xcz file.".to_string());
-    }
-    if cancelled.load(Ordering::SeqCst) {
-        return Err("Extraction cancelled.".to_string());
-    }
+) -> Result<(), String> {
+    (!inputs.is_empty()).or_err("Choose at least one .nsp, .nsz, .xci, or .xcz file.")?;
+    (!cancelled.load(Ordering::SeqCst)).or_err("Extraction cancelled.")?;
     for path in std::iter::once(keys_path).chain(inputs.iter().map(PathBuf::as_path)) {
-        if !path.is_file() {
-            return Err(format!("File not found: {}", path.display()));
-        }
+        path.is_file()
+            .or_err(&format!("File not found: {}", path.display()))?;
     }
 
     let fingerprints = fingerprint_inputs(inputs)?;
-    let mut resumed_state: Option<ExtractionState> = None;
-
+    let mut resumed = None;
     if out_dir.exists() {
-        if !out_dir.is_dir() {
-            return Err("Choose a new or empty output folder to avoid mixing dumps.".to_string());
-        }
-        let mut entries =
-            fs::read_dir(out_dir).map_err(|e| format!("Failed to inspect output folder: {e}"))?;
-        if entries.next().is_some() {
-            if let Some(existing) = load_state(out_dir) {
-                if existing.inputs == fingerprints {
-                    resumed_state = Some(existing);
-                } else {
-                    return Err(
-                        "This folder has an incomplete extraction for different game files. Choose an empty folder or clear it first."
-                            .to_string(),
-                    );
-                }
-            } else {
-                return Err(
-                    "Choose a new or empty output folder to avoid mixing dumps.".to_string()
-                );
-            }
+        out_dir
+            .is_dir()
+            .or_err("Choose a new or empty output folder to avoid mixing dumps.")?;
+        if fs::read_dir(out_dir).ctx("inspect out")?.next().is_some() {
+            let existing = load_state(out_dir)
+                .ctx("Choose a new or empty output folder to avoid mixing dumps.")?;
+            (existing.inputs == fingerprints).or_err(
+                "Incomplete extraction for different game files. Choose an empty folder.",
+            )?;
+            resumed = Some(existing);
         }
     }
-
-    fs::create_dir_all(out_dir).map_err(|e| format!("Failed to create output folder: {e}"))?;
-
-    let mut state = if let Some(existing) = resumed_state {
-        log("Resuming previous extraction from checkpoint.".to_string());
-        existing
-    } else {
-        let fresh = ExtractionState {
-            version: STATE_VERSION,
-            work_dir: String::new(),
-            inputs: fingerprints,
-            unpacked_nsps: Vec::new(),
-            completed_targets: Vec::new(),
-        };
-        save_state(out_dir, &fresh)?;
-        fresh
+    fs::create_dir_all(out_dir).ctx("create output folder")?;
+    let mut state = match resumed {
+        Some(existing) => {
+            log("Resuming previous extraction from checkpoint.".into());
+            existing
+        }
+        None => {
+            let fresh = ExtractionState {
+                version: STATE_VERSION,
+                work_dir: String::new(),
+                inputs: fingerprints,
+                unpacked_nsps: vec![],
+                completed_targets: vec![],
+            };
+            save_state(out_dir, &fresh)?;
+            fresh
+        }
     };
 
     let keyset = KeySet::from_file(keys_path)?;
     let mut title_keys = TitleKeyStore::from_keyset(&keyset);
-    let mut nca_sources: HashMap<String, NcaSource> = HashMap::new();
-    let mut cnmt_sources: Vec<(String, NcaSource)> = Vec::new();
-    let mut pending_ncz: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+    let (mut nca_sources, mut cnmt_sources, mut pending_ncz) =
+        (HashMap::new(), Vec::new(), Vec::new());
 
-    // Pass 1: Index all containers, load tickets, and collect .cnmt.nca + content NCAs.
-    let total_inputs = inputs.len();
+    // Pass 1: index containers.
     let total_input_bytes: u64 = inputs
         .iter()
-        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .filter_map(|path| fs::metadata(path).ok().map(|meta| meta.len()))
         .sum();
-    if total_inputs > 1 {
+    if inputs.len() > 1 {
         log(format!(
-            "[Switch] {total_inputs} containers ({}, streaming)",
+            "[Switch] {} containers ({}, streaming)",
+            inputs.len(),
             format_size(total_input_bytes)
         ));
     }
-    for (input_idx, input) in inputs.iter().enumerate() {
-        if cancelled.load(Ordering::SeqCst) {
-            return Err("Cancelled. Partial output was retained for resume.".to_string());
-        }
-        let file_name = input
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| input.display().to_string());
-        let file_size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-        let mut file =
-            File::open(input).map_err(|e| format!("Failed to open {}: {e}", input.display()))?;
-        let kind = detect_format(&mut file)
-            .map_err(|e| format!("Failed to detect format of {}: {e}", input.display()))?;
-        let label = container_label(input, kind);
-        if total_inputs == 1 {
+    for (input_idx, input_path) in inputs.iter().enumerate() {
+        (!cancelled.load(Ordering::SeqCst))
+            .or_err("Cancelled. Partial output was retained for resume.")?;
+        let file_name = input_path.file_name().map_or_else(
+            || input_path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let file_size = fs::metadata(input_path).map_or(0, |meta| meta.len());
+        let mut file = File::open(input_path).ctx("open input")?;
+        let kind = detect_format(&mut file).ctx("detect format")?;
+        let label = container_label(input_path, kind);
+        if inputs.len() == 1 {
             log(format!(
                 "[{label}] {file_name} ({}, streaming)",
                 format_size(file_size)
@@ -582,225 +453,199 @@ where
             log(format!(
                 "  [{}/{}] {label} · {file_name} ({})",
                 input_idx + 1,
-                total_inputs,
+                inputs.len(),
                 format_size(file_size)
             ));
         }
 
+        let mut register_entry = |name: String,
+                                  abs_offset: u64,
+                                  size: u64,
+                                  ticket_bytes: Option<Vec<u8>>|
+         -> Result<(), String> {
+            if let Some(raw_ticket) = ticket_bytes {
+                title_keys.add_ticket_bytes(&raw_ticket, &keyset)?;
+            } else if name.to_ascii_lowercase().ends_with(".cnmt.nca") {
+                cnmt_sources.push((
+                    name,
+                    NcaSource::Slice {
+                        path: input_path.clone(),
+                        offset: abs_offset,
+                        len: size,
+                    },
+                ));
+            } else if let Some((content_id, is_ncz)) = nca_content_id_from_name(&name) {
+                if is_ncz {
+                    pending_ncz.push((content_id, input_path.clone(), abs_offset, size));
+                } else {
+                    nca_sources.insert(
+                        content_id,
+                        NcaSource::Slice {
+                            path: input_path.clone(),
+                            offset: abs_offset,
+                            len: size,
+                        },
+                    );
+                }
+            }
+            Ok(())
+        };
+
         match kind {
             FormatKind::Pfs0 => {
                 let mut pfs = Pfs0::open(file)?;
-                let entries = pfs.entries().to_vec();
-                for (idx, entry) in entries.iter().enumerate() {
-                    let lower = entry.name.to_ascii_lowercase();
-                    if lower.ends_with(".tik") {
-                        let mut sub = pfs.open_index(idx)?;
-                        let mut buf = Vec::new();
-                        sub.read_to_end(&mut buf)
-                            .map_err(|e| format!("Failed to read {}: {e}", entry.name))?;
-                        title_keys.add_ticket_bytes(&buf, &keyset)?;
-                    } else if lower.ends_with(".cnmt.nca") {
-                        cnmt_sources.push((
-                            entry.name.clone(),
-                            NcaSource::Slice {
-                                container_path: input.clone(),
-                                offset: entry.abs_offset,
-                                len: entry.size,
-                            },
-                        ));
-                    } else if let Some((cid, is_ncz)) = nca_content_id_from_name(&entry.name) {
-                        if is_ncz {
-                            pending_ncz.push((cid, input.clone(), entry.abs_offset, entry.size));
-                        } else {
-                            nca_sources.insert(
-                                cid,
-                                NcaSource::Slice {
-                                    container_path: input.clone(),
-                                    offset: entry.abs_offset,
-                                    len: entry.size,
-                                },
-                            );
-                        }
-                    }
+                for (entry_idx, entry) in pfs.entries().to_vec().into_iter().enumerate() {
+                    let ticket_bytes = entry
+                        .name
+                        .to_ascii_lowercase()
+                        .ends_with(".tik")
+                        .then(|| {
+                            let mut buf = Vec::new();
+                            pfs.open_index(entry_idx)?
+                                .read_to_end(&mut buf)
+                                .ctx("read tik")?;
+                            Ok::<_, String>(buf)
+                        })
+                        .transpose()?;
+                    register_entry(entry.name, entry.abs_offset, entry.size, ticket_bytes)?;
                 }
             }
             FormatKind::Xci => {
                 let mut xci = Xci::open(file)?;
-                let root_offset = xci.header().root_hfs0_offset;
                 let secure_entry = xci
                     .root_entries()
                     .iter()
-                    .find(|e| e.name == "secure")
+                    .find(|entry| entry.name == "secure")
                     .cloned()
-                    .ok_or_else(|| format!("XCI {} has no secure partition", input.display()))?;
-                let secure_abs_base = root_offset
+                    .ctx("XCI missing secure partition")?;
+                let base_offset = xci
+                    .header()
+                    .root_hfs0_offset
                     .checked_add(secure_entry.abs_offset)
-                    .ok_or_else(|| "XCI secure partition offset overflow".to_string())?;
+                    .ctx("XCI offset overflow")?;
                 let mut secure = xci.partition("secure")?;
-                let entries = secure.entries().to_vec();
-                for (idx, entry) in entries.iter().enumerate() {
-                    let abs_offset = secure_abs_base
+                for (entry_idx, entry) in secure.entries().to_vec().into_iter().enumerate() {
+                    let abs_offset = base_offset
                         .checked_add(entry.abs_offset)
-                        .ok_or_else(|| format!("XCI entry {:?} offset overflow", entry.name))?;
-                    let lower = entry.name.to_ascii_lowercase();
-                    if lower.ends_with(".tik") {
-                        let mut sub = secure.open_index(idx)?;
-                        let mut buf = Vec::new();
-                        sub.read_to_end(&mut buf)
-                            .map_err(|e| format!("Failed to read {}: {e}", entry.name))?;
-                        title_keys.add_ticket_bytes(&buf, &keyset)?;
-                    } else if lower.ends_with(".cnmt.nca") {
-                        cnmt_sources.push((
-                            entry.name.clone(),
-                            NcaSource::Slice {
-                                container_path: input.clone(),
-                                offset: abs_offset,
-                                len: entry.size,
-                            },
-                        ));
-                    } else if let Some((cid, is_ncz)) = nca_content_id_from_name(&entry.name) {
-                        if is_ncz {
-                            pending_ncz.push((cid, input.clone(), abs_offset, entry.size));
-                        } else {
-                            nca_sources.insert(
-                                cid,
-                                NcaSource::Slice {
-                                    container_path: input.clone(),
-                                    offset: abs_offset,
-                                    len: entry.size,
-                                },
-                            );
-                        }
-                    }
+                        .ctx("XCI entry overflow")?;
+                    let ticket_bytes = entry
+                        .name
+                        .to_ascii_lowercase()
+                        .ends_with(".tik")
+                        .then(|| {
+                            let mut buf = Vec::new();
+                            secure
+                                .open_index(entry_idx)?
+                                .read_to_end(&mut buf)
+                                .ctx("read tik")?;
+                            Ok::<_, String>(buf)
+                        })
+                        .transpose()?;
+                    register_entry(entry.name, abs_offset, entry.size, ticket_bytes)?;
                 }
             }
             other => {
                 return Err(format!(
-                    "Unsupported container format ({}) for {}",
+                    "Unsupported container ({}) for {}",
                     other.label(),
-                    input.display()
+                    input_path.display()
                 ));
             }
         }
     }
+    (!cnmt_sources.is_empty()).or_err("No .cnmt.nca metadata found in input packages.")?;
 
-    if cnmt_sources.is_empty() {
-        return Err("No .cnmt.nca metadata found in input packages.".to_string());
-    }
-
-    // Pass 2: Decrypt and parse all .cnmt.nca files in memory (early keygen check).
+    // Pass 2: parse CNMTs, keep newest version per title_id.
     progress(ProgressEvent::indeterminate("Reading metadata…"));
-    let mut raw_titles: Vec<Cnmt> = Vec::new();
-    for (name, src) in &cnmt_sources {
-        let sub = src.open()?;
-        let mut nca = Nca::open(sub, &keyset, &title_keys)
-            .map_err(|e| format!("Failed to open {name}: {e}"))?;
-        let cnmt = nca
+    let mut newest_titles: BTreeMap<u64, Cnmt> = BTreeMap::new();
+    for (name, source) in &cnmt_sources {
+        let cnmt = Nca::open(source.open()?, &keyset, &title_keys)
+            .map_err(|err| format!("Failed to open {name}: {err}"))?
             .read_cnmt()
-            .map_err(|e| format!("Failed to read CNMT from {name}: {e}"))?;
+            .map_err(|err| format!("Failed to read CNMT {name}: {err}"))?;
         if matches!(
             cnmt.meta_type,
             ContentMetaType::Application | ContentMetaType::Patch | ContentMetaType::AddOnContent
-        ) {
-            raw_titles.push(cnmt);
+        ) && !newest_titles
+            .get(&cnmt.title_id)
+            .is_some_and(|existing| existing.version >= cnmt.version)
+        {
+            newest_titles.insert(cnmt.title_id, cnmt);
         }
     }
-
-    // Keep newest version per title_id.
-    let mut newest_map: BTreeMap<u64, Cnmt> = BTreeMap::new();
-    for cnmt in raw_titles {
-        match newest_map.get(&cnmt.title_id) {
-            Some(existing) if existing.version >= cnmt.version => {}
-            _ => {
-                newest_map.insert(cnmt.title_id, cnmt);
-            }
-        }
-    }
-    let titles: Vec<Cnmt> = newest_map.into_values().collect();
-
+    let titles: Vec<Cnmt> = newest_titles.into_values().collect();
     let bases: BTreeMap<u64, &Cnmt> = titles
         .iter()
-        .filter(|t| t.meta_type == ContentMetaType::Application)
-        .map(|t| (t.title_id, t))
+        .filter(|title| title.meta_type == ContentMetaType::Application)
+        .map(|title| (title.title_id, title))
         .collect();
-    let mut patches: HashMap<u64, &Cnmt> = HashMap::new();
+    let mut patches = HashMap::new();
     for patch in titles
         .iter()
-        .filter(|t| t.meta_type == ContentMetaType::Patch)
+        .filter(|title| title.meta_type == ContentMetaType::Patch)
     {
-        let app_id = patch
-            .application_id
-            .ok_or_else(|| format!("Patch {:016X} missing application_id", patch.title_id))?;
-        if !bases.contains_key(&app_id) {
-            return Err(format!(
-                "Update {:016X} requires base game {:016X}.",
-                patch.title_id, app_id
-            ));
-        }
+        let app_id = patch.application_id.ctx("Patch missing application_id")?;
+        bases.contains_key(&app_id).or_err(&format!(
+            "Update {:016X} requires base game {app_id:016X}.",
+            patch.title_id
+        ))?;
         patches.insert(app_id, patch);
     }
-
     let dlcs: Vec<&Cnmt> = titles
         .iter()
-        .filter(|t| t.meta_type == ContentMetaType::AddOnContent)
+        .filter(|title| title.meta_type == ContentMetaType::AddOnContent)
+        .collect();
+    let nacps: HashMap<u64, Nacp> = bases
+        .iter()
+        .filter_map(|(&app_id, &base)| {
+            patches
+                .get(&app_id)
+                .and_then(|patch| read_control_nacp(patch, &nca_sources, &keyset, &title_keys))
+                .or_else(|| read_control_nacp(base, &nca_sources, &keyset, &title_keys))
+                .map(|nacp| (app_id, nacp))
+        })
         .collect();
 
-    // Best-effort Control NACP lookup for game titles (title name, display version, publisher).
-    let mut base_nacps: HashMap<u64, Nacp> = HashMap::new();
-    for (&app_id, &base) in &bases {
-        let nacp = patches
-            .get(&app_id)
-            .and_then(|p| read_control_nacp(p, &nca_sources, &keyset, &title_keys))
-            .or_else(|| read_control_nacp(base, &nca_sources, &keyset, &title_keys));
-        if let Some(n) = nacp {
-            base_nacps.insert(app_id, n);
-        }
-    }
-
-    // Emit NUP-style metadata summary for all discovered titles.
-    let total_plan_titles = bases.len() + dlcs.len();
-    let mut kind_parts = Vec::new();
+    let (total_titles, total_ncas) = (
+        bases.len() + dlcs.len(),
+        nca_sources.len() + pending_ncz.len(),
+    );
+    let mut summary_parts = Vec::new();
     if !bases.is_empty() {
-        kind_parts.push(format!(
+        summary_parts.push(format!(
             "{} {}",
             bases.len(),
             if bases.len() == 1 { "game" } else { "games" }
         ));
     }
     if !dlcs.is_empty() {
-        kind_parts.push(format!(
+        summary_parts.push(format!(
             "{} {}",
             dlcs.len(),
             if dlcs.len() == 1 { "DLC" } else { "DLCs" }
         ));
     }
-    let total_ncas = nca_sources.len() + pending_ncz.len();
     log(format!(
-        "[Switch] Metadata verified · {} {} ({}), {} {}",
-        total_plan_titles,
-        if total_plan_titles == 1 {
-            "title"
-        } else {
-            "titles"
-        },
-        kind_parts.join(", "),
-        total_ncas,
+        "[Switch] Metadata verified · {total_titles} {} ({}), {total_ncas} {}",
+        if total_titles == 1 { "title" } else { "titles" },
+        summary_parts.join(", "),
         if total_ncas == 1 { "NCA" } else { "NCAs" }
     ));
+
     let mut plan_idx = 0usize;
     for (&app_id, &base) in &bases {
         plan_idx += 1;
         let patch = patches.get(&app_id).copied();
-        let chosen_ver = patch.map_or(base.version, |p| p.version);
         let root = if bases.len() > 1 {
             out_dir.join(format!("{app_id:016X}"))
         } else {
             out_dir.to_path_buf()
         };
-        let meta_suffix = format_nacp_meta_suffix(base_nacps.get(&app_id));
-        let flag_suffix = if patch.is_some() { " [updated]" } else { "" };
+        let version = patch.map_or(base.version, |p| p.version);
+        let suffix = format_nacp_suffix(nacps.get(&app_id));
+        let updated_tag = if patch.is_some() { " [updated]" } else { "" };
         log(format!(
-            "  [Title {plan_idx}/{total_plan_titles}] Base {app_id:016X} v{chosen_ver}{meta_suffix}{flag_suffix} -> {}",
+            "  [Title {plan_idx}/{total_titles}] Base {app_id:016X} v{version}{suffix}{updated_tag} -> {}",
             root.display()
         ));
     }
@@ -812,99 +657,80 @@ where
         {
             root = root.join(format!("{app_id:016X}"));
         }
-        root = root.join("DLC").join(format!("{:016X}", dlc.title_id));
         log(format!(
-            "  [Title {plan_idx}/{total_plan_titles}] DLC {:016X} v{} -> {}",
+            "  [Title {plan_idx}/{total_titles}] DLC {:016X} v{} -> {}",
             dlc.title_id,
             dlc.version,
-            root.display()
+            root.join("DLC")
+                .join(format!("{:016X}", dlc.title_id))
+                .display()
         ));
     }
 
-    // Pass 3: Decompress needed .ncz files in parallel into a persistent _nsp_work_* dir (for resume).
-    let mut work_dir_path: Option<PathBuf> = if !state.work_dir.is_empty() {
-        resolve_safe_work_dir(out_dir, &state.work_dir)
-    } else {
-        None
-    };
-
+    // Pass 3: parallel NCZ decompression.
+    let mut work_dir = (!state.work_dir.is_empty())
+        .then(|| resolve_safe_work_dir(out_dir, &state.work_dir))
+        .flatten();
     if !pending_ncz.is_empty() {
         let needed_ids: HashSet<String> = titles
             .iter()
-            .flat_map(|t| t.contents.iter())
-            .filter(|c| matches!(c.content_type, ContentType::Program | ContentType::Data))
-            .map(|c| c.content_id_hex())
+            .flat_map(|title| &title.contents)
+            .filter(|entry| matches!(entry.content_type, ContentType::Program | ContentType::Data))
+            .map(CnmtContentEntry::content_id_hex)
             .collect();
-
         let to_decompress: Vec<_> = pending_ncz
             .into_iter()
             .filter(|(cid, _, _, _)| needed_ids.contains(cid))
             .collect();
-
         if !to_decompress.is_empty() {
-            let wd = if let Some(existing) = work_dir_path.clone() {
-                existing
-            } else {
-                let created = tempfile::Builder::new()
-                    .prefix("_nsp_work_")
-                    .tempdir_in(out_dir)
-                    .map_err(|e| format!("Failed to create working directory for NCZ: {e}"))?
-                    .keep();
-                let wd_name = created
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "_nsp_work".to_string());
-                state.work_dir = wd_name;
-                save_state(out_dir, &state)?;
-                work_dir_path = Some(created.clone());
-                created
+            let active_work_dir = match work_dir.clone() {
+                Some(existing) => existing,
+                None => {
+                    let created = tempfile::Builder::new()
+                        .prefix("_nsp_work_")
+                        .tempdir_in(out_dir)
+                        .ctx("mk workdir")?
+                        .keep();
+                    state.work_dir = created
+                        .file_name()
+                        .map_or_else(|| "_nsp_work".into(), |s| s.to_string_lossy().into_owned());
+                    save_state(out_dir, &state)?;
+                    work_dir = Some(created.clone());
+                    created
+                }
             };
-
-            let mut cid_roles: HashMap<String, &'static str> = HashMap::new();
-            for t in &titles {
-                let role = match t.meta_type {
+            let mut roles = HashMap::new();
+            for title in &titles {
+                let role = match title.meta_type {
                     ContentMetaType::Application => "Base",
                     ContentMetaType::Patch => "Update",
                     ContentMetaType::AddOnContent => "DLC",
                     _ => "Content",
                 };
-                for c in &t.contents {
-                    if matches!(c.content_type, ContentType::Program | ContentType::Data) {
-                        cid_roles.entry(c.content_id_hex()).or_insert(role);
-                    }
+                for entry in title.contents.iter().filter(|entry| {
+                    matches!(entry.content_type, ContentType::Program | ContentType::Data)
+                }) {
+                    roles.entry(entry.content_id_hex()).or_insert(role);
                 }
             }
-
             let mut jobs = Vec::new();
-            for (cid, container_path, offset, len) in to_decompress {
-                let nca_path = wd.join(format!("{cid}.nca"));
-                let done_key = format!("ncz:{cid}");
+            for (content_id, path, offset, len) in to_decompress {
+                let nca_path = active_work_dir.join(format!("{content_id}.nca"));
+                let done_key = format!("ncz:{content_id}");
                 if state.completed_targets.contains(&done_key) && nca_path.is_file() {
-                    log(format!("Skipping already-decompressed {cid}.ncz"));
-                    nca_sources.insert(cid, NcaSource::File(nca_path));
+                    log(format!("Skipping already-decompressed {content_id}.ncz"));
+                    nca_sources.insert(content_id, NcaSource::File(nca_path));
                 } else {
-                    let role = cid_roles.get(&cid).copied().unwrap_or("Content");
-                    jobs.push((cid, role, container_path, offset, len, nca_path, done_key));
+                    let role = roles.get(&content_id).copied().unwrap_or("Content");
+                    jobs.push((content_id, role, path, offset, len, nca_path, done_key));
                 }
             }
-
             if !jobs.is_empty() {
-                let mut role_counts: HashMap<&'static str, usize> = HashMap::new();
-                for (_, role, _, _, _, _, _) in &jobs {
-                    *role_counts.entry(*role).or_insert(0) += 1;
+                let mut role_counts: HashMap<&str, usize> = HashMap::new();
+                for job in &jobs {
+                    *role_counts.entry(job.1).or_default() += 1;
                 }
-                let display_names: Vec<String> = jobs
-                    .iter()
-                    .map(|(cid, role, _, _, _, _, _)| {
-                        if role_counts.get(role).copied().unwrap_or(0) > 1 {
-                            format!("{role} {}", &cid[..cid.len().min(8)])
-                        } else {
-                            (*role).to_string()
-                        }
-                    })
-                    .collect();
-
-                let ncz_workers = std::thread::available_parallelism()
+                let workers = std::thread::available_parallelism()
                     .map(usize::from)
                     .unwrap_or(2)
                     .saturating_sub(2)
@@ -912,146 +738,139 @@ where
                     .min(jobs.len());
                 if jobs.len() > 1 {
                     log(format!(
-                        "[NCZ] Decompressing {} files ({ncz_workers} parallel)",
+                        "[NCZ] Decompressing {} files ({workers} parallel)",
                         jobs.len()
                     ));
                 }
-                let next_job = AtomicUsize::new(0);
-                let aborted = AtomicBool::new(false);
-                let first_err: Mutex<Option<String>> = Mutex::new(None);
-                let completed_keys: Mutex<Vec<(String, PathBuf, String)>> = Mutex::new(Vec::new());
-                let initial_totals: Vec<(String, u64)> = jobs
+                let initial_jobs: Vec<_> = jobs
                     .iter()
-                    .zip(&display_names)
-                    .map(|((_, _, container_path, offset, len, _, _), label)| {
-                        let estimated = File::open(container_path)
+                    .map(|(cid, role, path, offset, len, _, _)| {
+                        let label = if role_counts[role] > 1 {
+                            format!("{role} {}", &cid[..cid.len().min(8)])
+                        } else {
+                            (*role).into()
+                        };
+                        let est = File::open(path)
                             .ok()
-                            .and_then(|file| SubReader::new(file, *offset, *len).ok())
+                            .and_then(|f| SubReader::new(f, *offset, *len).ok())
                             .and_then(|sub| peek_ncz_decompressed_size(sub, Some(*len)).ok())
                             .unwrap_or(*len);
-                        (label.clone(), estimated)
+                        (label, est)
                     })
                     .collect();
-                let prog_state = Mutex::new(NczProgressState::new(initial_totals));
+                let next_job = AtomicUsize::new(0);
+                let aborted = AtomicBool::new(false);
+                let first_err = Mutex::new(None::<String>);
+                let completed = Mutex::new(Vec::new());
+                let prog_state = Mutex::new(NczProgressState::new(initial_jobs));
                 progress(prog_state.lock().unwrap().snapshot());
-
+                enum Msg {
+                    Progress(ProgressEvent),
+                    Log(String),
+                }
                 std::thread::scope(|scope| {
-                    let (msg_tx, msg_rx) = mpsc::channel::<NczWorkerMsg>();
-                    for _ in 0..ncz_workers {
-                        let cancelled = cancelled.clone();
-                        let jobs_ref = &jobs;
-                        let next_job_ref = &next_job;
-                        let aborted_ref = &aborted;
-                        let first_err_ref = &first_err;
-                        let completed_ref = &completed_keys;
-                        let prog_state_ref = &prog_state;
-                        let msg_tx = msg_tx.clone();
+                    let (tx, rx) = mpsc::channel::<Msg>();
+                    for _ in 0..workers {
+                        let (cancel, tx) = (cancelled.clone(), tx.clone());
+                        let (jobs, next_job, aborted, first_err, completed, prog_state) = (
+                            &jobs,
+                            &next_job,
+                            &aborted,
+                            &first_err,
+                            &completed,
+                            &prog_state,
+                        );
                         scope.spawn(move || {
                             loop {
-                                if cancelled.load(Ordering::SeqCst)
-                                    || aborted_ref.load(Ordering::SeqCst)
-                                {
-                                    if cancelled.load(Ordering::SeqCst) {
-                                        let mut g = first_err_ref.lock().unwrap();
-                                        if g.is_none() {
-                                            *g = Some("Extraction cancelled.".to_string());
-                                        }
-                                    }
+                                if cancel.load(Ordering::SeqCst) {
+                                    first_err
+                                        .lock()
+                                        .unwrap()
+                                        .get_or_insert("Extraction cancelled.".into());
                                     return;
                                 }
-                                let idx = next_job_ref.fetch_add(1, Ordering::Relaxed);
-                                if idx >= jobs_ref.len() {
+                                if aborted.load(Ordering::SeqCst) {
                                     return;
                                 }
-                                let (cid, role, container_path, offset, len, nca_path, done_key) =
-                                    &jobs_ref[idx];
-                                let _ = msg_tx.send(NczWorkerMsg::Log(format!(
+                                let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                                let Some((cid, role, path, offset, len, nca_path, done_key)) =
+                                    jobs.get(idx)
+                                else {
+                                    return;
+                                };
+                                let _ = tx.send(Msg::Log(format!(
                                     "  Decompressing {role} ({cid}.ncz, {})...",
                                     format_size(*len)
                                 )));
                                 let res: Result<(), String> = (|| {
-                                    let file = File::open(container_path).map_err(|e| {
-                                        format!("Failed to open {}: {e}", container_path.display())
-                                    })?;
-                                    let sub = SubReader::new(file, *offset, *len)
-                                        .map_err(|e| format!("Failed to slice {cid}.ncz: {e}"))?;
+                                    let sub = SubReader::new(
+                                        File::open(path).ctx("open")?,
+                                        *offset,
+                                        *len,
+                                    )
+                                    .ctx("slice ncz")?;
                                     {
-                                        let ev = {
-                                            let mut st = prog_state_ref.lock().unwrap();
-                                            st.jobs[idx].phase = NczJobPhase::Decompressing;
-                                            st.snapshot()
-                                        };
-                                        let _ = msg_tx.send(NczWorkerMsg::Progress(ev));
+                                        let mut guard = prog_state.lock().unwrap();
+                                        guard.0[idx].phase = NczPhase::Decompressing;
+                                        let _ = tx.send(Msg::Progress(guard.snapshot()));
                                     }
-
                                     let mut last_emit = Instant::now();
                                     let out_size = decompress_ncz_reader(
                                         sub,
                                         Some(*len),
                                         nca_path,
-                                        &cancelled,
+                                        &cancel,
                                         |done, total| {
                                             if last_emit.elapsed() >= NCZ_PROGRESS_INTERVAL {
-                                                let ev = {
-                                                    let mut st = prog_state_ref.lock().unwrap();
-                                                    st.jobs[idx].decomp_done = done;
-                                                    st.jobs[idx].decomp_total = total.max(done);
-                                                    st.snapshot()
-                                                };
-                                                let _ = msg_tx.send(NczWorkerMsg::Progress(ev));
+                                                let mut guard = prog_state.lock().unwrap();
+                                                guard.0[idx].done = done;
+                                                guard.0[idx].total = total.max(done);
+                                                let _ = tx.send(Msg::Progress(guard.snapshot()));
                                                 last_emit = Instant::now();
                                             }
                                         },
                                     )?;
-                                    let ev = {
-                                        let mut st = prog_state_ref.lock().unwrap();
-                                        st.jobs[idx].phase = NczJobPhase::Done;
-                                        st.jobs[idx].decomp_done = out_size;
-                                        st.jobs[idx].decomp_total = out_size;
-                                        st.snapshot()
-                                    };
-                                    let _ = msg_tx.send(NczWorkerMsg::Progress(ev));
-                                    let _ = msg_tx.send(NczWorkerMsg::Log(format!(
+                                    {
+                                        let mut guard = prog_state.lock().unwrap();
+                                        guard.0[idx].phase = NczPhase::Done;
+                                        guard.0[idx].done = out_size;
+                                        guard.0[idx].total = out_size;
+                                        let _ = tx.send(Msg::Progress(guard.snapshot()));
+                                    }
+                                    let _ = tx.send(Msg::Log(format!(
                                         "  Decompressed {role} ({cid}.ncz) -> {}",
                                         format_size(out_size)
                                     )));
                                     Ok(())
                                 })();
                                 match res {
-                                    Ok(()) => {
-                                        completed_ref.lock().unwrap().push((
-                                            cid.clone(),
-                                            nca_path.clone(),
-                                            done_key.clone(),
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        aborted_ref.store(true, Ordering::SeqCst);
-                                        let mut g = first_err_ref.lock().unwrap();
-                                        if g.is_none() {
-                                            *g = Some(e);
-                                        }
+                                    Ok(()) => completed.lock().unwrap().push((
+                                        cid.clone(),
+                                        nca_path.clone(),
+                                        done_key.clone(),
+                                    )),
+                                    Err(err) => {
+                                        aborted.store(true, Ordering::SeqCst);
+                                        first_err.lock().unwrap().get_or_insert(err);
                                         return;
                                     }
                                 }
                             }
                         });
                     }
-                    drop(msg_tx);
-                    for msg in msg_rx {
+                    drop(tx);
+                    for msg in rx {
                         match msg {
-                            NczWorkerMsg::Progress(ev) => progress(ev),
-                            NczWorkerMsg::Log(line) => log(line),
+                            Msg::Progress(event) => progress(event),
+                            Msg::Log(line) => log(line),
                         }
                     }
                 });
-
-                for (cid, nca_path, done_key) in completed_keys.into_inner().unwrap() {
+                for (cid, nca_path, done_key) in completed.into_inner().unwrap() {
                     nca_sources.insert(cid, NcaSource::File(nca_path));
                     state.completed_targets.push(done_key);
                 }
                 save_state(out_dir, &state)?;
-
                 if let Some(err) = first_err.into_inner().unwrap() {
                     return Err(err);
                 }
@@ -1059,10 +878,15 @@ where
         }
     }
 
-    // Pass 4: Extract Base (+ Update via BKTR) Programs.
-    let mut results: Vec<NativeExtractionEntry> = Vec::new();
-    let mut grand_files = 0usize;
-    let mut grand_bytes = 0u64;
+    // Pass 4: Base (+ Update BKTR) programs.
+    let (mut results, mut total_files, mut total_bytes) = (Vec::new(), 0usize, 0u64);
+    let mut ctx = ExtractCtx {
+        keyset: &keyset,
+        title_keys: &title_keys,
+        cancelled: &cancelled,
+        log,
+        on_progress: progress,
+    };
     for (&app_id, &base) in &bases {
         let patch = patches.get(&app_id).copied();
         let root = if bases.len() > 1 {
@@ -1070,193 +894,154 @@ where
         } else {
             out_dir.to_path_buf()
         };
-
-        let base_progs: BTreeMap<u8, String> = base
-            .contents
-            .iter()
-            .filter(|c| c.content_type == ContentType::Program)
-            .map(|c| (c.id_offset, c.content_id_hex()))
-            .collect();
-        let patch_progs: BTreeMap<u8, String> = patch
-            .map(|p| {
-                p.contents
-                    .iter()
-                    .filter(|c| c.content_type == ContentType::Program)
-                    .map(|c| (c.id_offset, c.content_id_hex()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if base_progs.is_empty() {
-            return Err(format!("Base {app_id:016X} has no Program NCA."));
-        }
-        if patch_progs.keys().any(|k| !base_progs.contains_key(k)) {
-            return Err("Update includes a program without matching base content.".to_string());
-        }
-
-        let chosen_ver = patch.map_or(base.version, |p| p.version);
-        let title_suffix = base_nacps
+        let programs_of = |cnmt: &Cnmt| -> BTreeMap<u8, String> {
+            cnmt.contents
+                .iter()
+                .filter(|entry| entry.content_type == ContentType::Program)
+                .map(|entry| (entry.id_offset, entry.content_id_hex()))
+                .collect()
+        };
+        let (base_programs, patch_programs) = (
+            programs_of(base),
+            patch.map(programs_of).unwrap_or_default(),
+        );
+        (!base_programs.is_empty()).or_err(&format!("Base {app_id:016X} has no Program NCA."))?;
+        (!patch_programs
+            .keys()
+            .any(|idx| !base_programs.contains_key(idx)))
+        .or_err("Update program missing matching base content.")?;
+        let version = patch.map_or(base.version, |p| p.version);
+        let title_suffix = nacps
             .get(&app_id)
             .and_then(|n| n.primary_title())
-            .map(|(name, _)| format!(" ({name})"))
-            .unwrap_or_default();
-        let flag_suffix = if patch.is_some() { " [updated]" } else { "" };
-        log(format!(
-            "Extracting Base {app_id:016X} v{chosen_ver}{title_suffix}{flag_suffix} -> {}",
+            .map_or(String::new(), |(name, _)| format!(" ({name})"));
+        let updated_tag = if patch.is_some() { " [updated]" } else { "" };
+        (ctx.log)(format!(
+            "Extracting Base {app_id:016X} v{version}{title_suffix}{updated_tag} -> {}",
             root.display()
         ));
 
-        let multi_prog = base_progs.len() > 1;
-        for (&index, base_cid) in &base_progs {
-            let target = if index == 0 {
+        for (&prog_idx, base_cid) in &base_programs {
+            let target_dir = if prog_idx == 0 {
                 root.clone()
             } else {
-                root.join("programs").join(index.to_string())
+                root.join("programs").join(prog_idx.to_string())
             };
-            let patch_cid = patch_progs.get(&index);
-            let active_cid = patch_cid.unwrap_or(base_cid);
-            let active_src = nca_sources
-                .get(active_cid)
-                .ok_or_else(|| format!("Missing Program NCA {active_cid}.nca"))?;
-
-            let mut active_nca = Nca::open(active_src.open()?, &keyset, &title_keys)?;
-            let has_exefs = active_nca
-                .header()
-                .fs_headers
-                .first()
-                .and_then(|h| h.as_ref())
-                .is_some_and(|h| h.fs_type == FsType::PartitionFs);
-            let sec1_info = active_nca
-                .header()
-                .fs_headers
-                .get(1)
-                .and_then(|h| h.as_ref())
-                .cloned();
-
-            let exefs_label = if multi_prog {
-                format!("program {index} / exefs")
+            let active_source = nca_sources
+                .get(patch_programs.get(&prog_idx).unwrap_or(base_cid))
+                .ctx("Missing Program NCA")?;
+            let mut active_nca = Nca::open(active_source.open()?, ctx.keyset, ctx.title_keys)?;
+            let has_exefs = active_nca.header().fs_headers[0]
+                .as_ref()
+                .is_some_and(|hdr| hdr.fs_type == FsType::PartitionFs);
+            let sec1_header = active_nca.header().fs_headers[1].clone();
+            let (exefs_label, romfs_label) = if base_programs.len() > 1 {
+                (
+                    format!("program {prog_idx} / exefs"),
+                    format!("program {prog_idx} / romfs"),
+                )
             } else {
-                "exefs".to_string()
-            };
-            let romfs_label = if multi_prog {
-                format!("program {index} / romfs")
-            } else {
-                "romfs".to_string()
+                ("exefs".into(), "romfs".into())
             };
 
-            // Section 0: ExeFS (PFS0)
             if has_exefs {
-                let exefs_key = format!("game:{app_id:016X}:prog:{index}:exefs");
-                let exefs_dir = target.join("exefs");
-                if state.completed_targets.contains(&exefs_key) && exefs_dir.join("main").is_file()
+                let target_key = format!("game:{app_id:016X}:prog:{prog_idx}:exefs");
+                let exefs_dir = target_dir.join("exefs");
+                if state.completed_targets.contains(&target_key) && exefs_dir.join("main").is_file()
                 {
-                    log(format!("  [{exefs_label}] already extracted, skipping"));
+                    (ctx.log)(format!("  [{exefs_label}] already extracted, skipping"));
                 } else {
                     if exefs_dir.exists() {
                         let _ = fs::remove_dir_all(&exefs_dir);
                     }
                     let mut exefs = active_nca.open_pfs0_section(0)?;
-                    let exefs_files = exefs.entries().len();
-                    let exefs_bytes: u64 = exefs.entries().iter().map(|e| e.size).sum();
-                    progress(ProgressEvent::bytes(
+                    let exefs_bytes: u64 = exefs.entries().iter().map(|entry| entry.size).sum();
+                    (ctx.on_progress)(ProgressEvent::bytes(
                         "Extracting ExeFS…",
                         0,
                         exefs_bytes,
-                        String::new(),
+                        "",
                     ));
-                    let mut part = PartitionLogState::start(
+                    let mut partition_log = start_partition_log(
                         &exefs_label,
-                        exefs_files,
+                        exefs.entries().len(),
                         exefs_bytes,
                         None,
-                        log,
+                        ctx.log,
                     );
-                    let (done_files, done_bytes) = exefs.extract_all_with_callback(
+                    let (files, bytes) = exefs.extract_all_with_callback(
                         &exefs_dir,
-                        &cancelled,
-                        &mut |name, sz, done, bytes| {
-                            progress(ProgressEvent::bytes(
+                        ctx.cancelled,
+                        &mut |name, size, _, written| {
+                            (ctx.on_progress)(ProgressEvent::bytes(
                                 "Extracting ExeFS…",
-                                bytes,
-                                exefs_bytes.max(bytes),
+                                written,
+                                exefs_bytes.max(written),
                                 format!("exefs/{name}"),
                             ));
-                            part.on_file(name, sz, done, bytes, log);
+                            partition_log.record(
+                                &format!("{exefs_label}/{name}"),
+                                size,
+                                false,
+                                "",
+                                ctx.log,
+                            );
                         },
                     )?;
-                    part.finish(done_files, done_bytes, log);
-                    grand_files = grand_files.saturating_add(done_files);
-                    grand_bytes = grand_bytes.saturating_add(done_bytes);
-                    state.completed_targets.push(exefs_key);
+                    partition_log.finish("", ctx.log);
+                    total_files += files;
+                    total_bytes += bytes;
+                    state.completed_targets.push(target_key);
                     save_state(out_dir, &state)?;
                 }
             }
             drop(active_nca);
 
-            // Section 1: RomFS (standalone or BKTR-patched, multi-threaded)
-            if let Some(fs1) = sec1_info
+            if let Some(fs1) = sec1_header
                 && fs1.fs_type == FsType::RomFs
             {
-                let romfs_key = format!("game:{app_id:016X}:prog:{index}:romfs");
-                let romfs_dir = target.join("romfs");
-                if state.completed_targets.contains(&romfs_key) && romfs_dir.is_dir() {
-                    log(format!("  [{romfs_label}] already extracted, skipping"));
+                let target_key = format!("game:{app_id:016X}:prog:{prog_idx}:romfs");
+                let romfs_dir = target_dir.join("romfs");
+                if state.completed_targets.contains(&target_key) && romfs_dir.is_dir() {
+                    (ctx.log)(format!("  [{romfs_label}] already extracted, skipping"));
                 } else {
                     if romfs_dir.exists() {
                         let _ = fs::remove_dir_all(&romfs_dir);
                     }
-                    let stage = "Extracting RomFS…";
-                    let (done_files, done_bytes) = if fs1.encryption_type == EncryptionType::AesCtrEx
-                    {
-                        let base_src = nca_sources
-                            .get(base_cid)
-                            .ok_or_else(|| format!("Missing base Program NCA {base_cid}.nca"))?;
-                        extract_patched_romfs(
-                            active_src,
-                            1,
-                            base_src,
-                            1,
-                            &keyset,
-                            &title_keys,
-                            &romfs_dir,
-                            stage,
-                            &romfs_label,
-                            &cancelled,
-                            log,
-                            progress,
-                        )?
-                    } else {
-                        extract_standalone_romfs(
-                            active_src,
-                            1,
-                            &keyset,
-                            &title_keys,
-                            &romfs_dir,
-                            stage,
-                            &romfs_label,
-                            &cancelled,
-                            log,
-                            progress,
-                        )?
-                    };
-                    grand_files = grand_files.saturating_add(done_files);
-                    grand_bytes = grand_bytes.saturating_add(done_bytes);
-                    state.completed_targets.push(romfs_key);
+                    let base_arg = (fs1.encryption_type == EncryptionType::AesCtrEx)
+                        .then(|| {
+                            nca_sources
+                                .get(base_cid)
+                                .ctx("Missing base Program NCA")
+                                .map(|src| (src, 1))
+                        })
+                        .transpose()?;
+                    let (files, bytes) = extract_romfs(
+                        active_source,
+                        1,
+                        base_arg,
+                        &romfs_dir,
+                        "Extracting RomFS…",
+                        &romfs_label,
+                        &mut ctx,
+                    )?;
+                    total_files += files;
+                    total_bytes += bytes;
+                    state.completed_targets.push(target_key);
                     save_state(out_dir, &state)?;
                 }
             }
         }
-
-        results.push(NativeExtractionEntry {
+        results.push(NativeEntry {
             title_id: format!("{app_id:016X}"),
-            version: chosen_ver,
+            version,
             kind: "game",
             folder: Some(root.to_string_lossy().into_owned()),
             status: None,
         });
     }
 
-    // Pass 5: Extract DLCs.
+    // Pass 5: DLCs.
     for &dlc in &dlcs {
         let mut root = out_dir.to_path_buf();
         if bases.len() > 1
@@ -1265,18 +1050,17 @@ where
             root = root.join(format!("{app_id:016X}"));
         }
         root = root.join("DLC").join(format!("{:016X}", dlc.title_id));
-
         let data_entries: Vec<_> = dlc
             .contents
             .iter()
-            .filter(|c| c.content_type == ContentType::Data)
+            .filter(|entry| entry.content_type == ContentType::Data)
             .collect();
         if data_entries.is_empty() {
-            log(format!(
+            (ctx.log)(format!(
                 "DLC {:016X} v{}: no Data NCA (entitlement only, no RomFS to extract)",
                 dlc.title_id, dlc.version
             ));
-            results.push(NativeExtractionEntry {
+            results.push(NativeEntry {
                 title_id: format!("{:016X}", dlc.title_id),
                 version: dlc.version,
                 kind: "dlc",
@@ -1285,58 +1069,50 @@ where
             });
             continue;
         }
-
-        log(format!(
+        (ctx.log)(format!(
             "Extracting DLC {:016X} v{} -> {}",
             dlc.title_id,
             dlc.version,
             root.display()
         ));
-        let multi_data = data_entries.len() > 1;
         for entry in &data_entries {
-            let cid = entry.content_id_hex();
-            let target = if !multi_data {
+            let target_dir = if data_entries.len() == 1 {
                 root.clone()
             } else {
                 root.join(format!("content-{}", entry.id_offset))
             };
-            let part_label = if !multi_data {
-                "romfs".to_string()
+            let part_label = if data_entries.len() == 1 {
+                "romfs".into()
             } else {
                 format!("content-{} / romfs", entry.id_offset)
             };
-            let dlc_key = format!("dlc:{:016X}:content:{}", dlc.title_id, entry.id_offset);
-            let romfs_dir = target.join("romfs");
-            if state.completed_targets.contains(&dlc_key) && romfs_dir.is_dir() {
-                log(format!("  [{part_label}] already extracted, skipping"));
+            let target_key = format!("dlc:{:016X}:content:{}", dlc.title_id, entry.id_offset);
+            let romfs_dir = target_dir.join("romfs");
+            if state.completed_targets.contains(&target_key) && romfs_dir.is_dir() {
+                (ctx.log)(format!("  [{part_label}] already extracted, skipping"));
                 continue;
             }
             if romfs_dir.exists() {
                 let _ = fs::remove_dir_all(&romfs_dir);
             }
-            let src = nca_sources
-                .get(&cid)
-                .ok_or_else(|| format!("Missing DLC Data NCA {cid}.nca"))?;
-            let stage = "Extracting DLC…";
-            let (done_files, done_bytes) = extract_standalone_romfs(
-                src,
+            let source = nca_sources
+                .get(&entry.content_id_hex())
+                .ctx("Missing DLC Data NCA")?;
+            let (files, bytes) = extract_romfs(
+                source,
                 0,
-                &keyset,
-                &title_keys,
+                None,
                 &romfs_dir,
-                stage,
+                "Extracting DLC…",
                 &part_label,
-                &cancelled,
-                log,
-                progress,
+                &mut ctx,
             )?;
-            grand_files = grand_files.saturating_add(done_files);
-            grand_bytes = grand_bytes.saturating_add(done_bytes);
-            state.completed_targets.push(dlc_key);
+            total_files += files;
+            total_bytes += bytes;
+            state.completed_targets.push(target_key);
             save_state(out_dir, &state)?;
         }
-
-        results.push(NativeExtractionEntry {
+        results.push(NativeEntry {
             title_id: format!("{:016X}", dlc.title_id),
             version: dlc.version,
             kind: "dlc",
@@ -1345,27 +1121,21 @@ where
         });
     }
 
-    if cancelled.load(Ordering::SeqCst) {
-        return Err("Cancelled. Partial output was retained for resume.".to_string());
-    }
-    if results.is_empty() {
-        return Err("No base game or DLC content found.".to_string());
-    }
-
-    let manifest = serde_json::to_string_pretty(&results)
-        .map_err(|e| format!("Failed to serialize extraction manifest: {e}"))?;
-    fs::write(out_dir.join("extraction.json"), manifest)
-        .map_err(|e| format!("Failed to write extraction.json: {e}"))?;
-
-    // Extraction succeeded: clean up checkpoint and any NCZ working directory.
+    (!ctx.cancelled.load(Ordering::SeqCst))
+        .or_err("Cancelled. Partial output was retained for resume.")?;
+    (!results.is_empty()).or_err("No base game or DLC content found.")?;
+    fs::write(
+        out_dir.join("extraction.json"),
+        serde_json::to_string_pretty(&results).ctx("serialize manifest")?,
+    )
+    .ctx("write extraction.json")?;
     let _ = fs::remove_file(out_dir.join(STATE_FILE_NAME));
-    if let Some(wd) = work_dir_path {
-        let _ = fs::remove_dir_all(wd);
+    if let Some(dir) = work_dir {
+        let _ = fs::remove_dir_all(dir);
     }
-
-    log(format!(
-        "Done. Extracted {grand_files} files ({}) to {}.",
-        format_size(grand_bytes),
+    (ctx.log)(format!(
+        "Done. Extracted {total_files} files ({}) to {}.",
+        format_size(total_bytes),
         out_dir.display()
     ));
     Ok(())
@@ -1377,42 +1147,44 @@ mod tests {
 
     #[test]
     fn test_ncz_progress_state_transitions() {
-        let mut st = NczProgressState::new(vec![
-            ("Base".to_string(), 100),
-            ("Update".to_string(), 200),
-        ]);
-
-        let ev = st.snapshot();
-        assert_eq!(ev.stage, "Decompressing NCZ (1/2)");
-        assert_eq!(ev.byte_progress, Some((0, 300)));
-        assert_eq!(ev.current, "");
-
-        st.jobs[0].phase = NczJobPhase::Decompressing;
-        st.jobs[0].decomp_done = 100;
-        st.jobs[0].decomp_total = 400;
-        st.jobs[1].phase = NczJobPhase::Decompressing;
-        st.jobs[1].decomp_done = 100;
-        st.jobs[1].decomp_total = 500;
-        let ev = st.snapshot();
-        assert_eq!(ev.stage, "Decompressing NCZ (1/2)");
-        assert_eq!(ev.byte_progress, Some((200, 900)));
-        assert_eq!(ev.current, "Base (25%) · Update (20%)");
-
-        st.jobs[1].phase = NczJobPhase::Done;
-        st.jobs[1].decomp_done = 500;
-        st.jobs[1].decomp_total = 500;
-        let ev = st.snapshot();
-        assert_eq!(ev.stage, "Decompressing NCZ (2/2)");
-        assert_eq!(ev.byte_progress, Some((600, 900)));
-        assert_eq!(ev.current, "Base (25%)");
-
-        st.jobs[0].phase = NczJobPhase::Done;
-        st.jobs[0].decomp_done = 400;
-        st.jobs[0].decomp_total = 400;
-        let ev = st.snapshot();
-        assert_eq!(ev.stage, "Decompressing NCZ (2/2)");
-        assert_eq!(ev.byte_progress, Some((900, 900)));
-        assert_eq!(ev.percentage(), Some(100.0));
-        assert_eq!(ev.current, "");
+        let mut state = NczProgressState::new(vec![("Base".into(), 100), ("Update".into(), 200)]);
+        let ev = state.snapshot();
+        assert_eq!(
+            (ev.stage.as_str(), ev.byte_progress, ev.current.as_str()),
+            ("Decompressing NCZ (1/2)", Some((0, 300)), "")
+        );
+        state.0 = vec![
+            NczJobProgress {
+                label: "Base".into(),
+                phase: NczPhase::Decompressing,
+                done: 100,
+                total: 400,
+            },
+            NczJobProgress {
+                label: "Update".into(),
+                phase: NczPhase::Decompressing,
+                done: 100,
+                total: 500,
+            },
+        ];
+        let ev = state.snapshot();
+        assert_eq!(
+            (ev.byte_progress, ev.current.as_str()),
+            (Some((200, 900)), "Base (25%) · Update (20%)")
+        );
+        state.0[1].phase = NczPhase::Done;
+        state.0[1].done = 500;
+        let ev = state.snapshot();
+        assert_eq!(
+            (ev.stage.as_str(), ev.byte_progress, ev.current.as_str()),
+            ("Decompressing NCZ (2/2)", Some((600, 900)), "Base (25%)")
+        );
+        state.0[0].phase = NczPhase::Done;
+        state.0[0].done = 400;
+        let ev = state.snapshot();
+        assert_eq!(
+            (ev.byte_progress, ev.percentage(), ev.current.as_str()),
+            (Some((900, 900)), Some(100.0), "")
+        );
     }
 }

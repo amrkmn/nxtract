@@ -26,12 +26,8 @@ impl ThemePref {
     }
 }
 
-fn deserialize_theme_pref<'de, D>(deserializer: D) -> Result<Option<ThemePref>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw: Option<String> = Option::deserialize(deserializer)?;
-    Ok(match raw.as_deref() {
+fn deserialize_theme_pref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ThemePref>, D::Error> {
+    Ok(match Option::<String>::deserialize(d)?.as_deref() {
         Some("light") => Some(ThemePref::Light),
         Some("dark") => Some(ThemePref::Dark),
         _ => None,
@@ -62,12 +58,6 @@ pub struct AppConfig {
     pub managed_cli_path: Option<String>,
 }
 
-/// Returns the active config.json path:
-/// - Portable mode: `<exe_dir>/config.json` if it already exists next to the executable.
-/// - Otherwise standard OS config directory:
-///   - Linux:   `$XDG_CONFIG_HOME/nxtract/config.json` (`~/.config/nxtract/config.json`)
-///   - macOS:   `~/Library/Application Support/nxtract/config.json`
-///   - Windows: `%APPDATA%\nxtract\config.json`
 pub fn config_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -77,17 +67,16 @@ pub fn config_path() -> Option<PathBuf> {
             return Some(portable);
         }
     }
-    dirs::config_dir().map(|dir| dir.join("nxtract").join("config.json"))
+    dirs::config_dir().map(|d| d.join("nxtract").join("config.json"))
 }
 
 pub fn load_config() -> AppConfig {
-    if let Some(path) = config_path()
-        && path.is_file()
+    if let Some(p) = config_path()
+        && p.is_file()
     {
-        return load_config_from(&path);
+        return load_config_from(&p);
     }
-    // Migrate seamlessly from legacy nsp-unpacker config if present.
-    if let Some(legacy) = dirs::config_dir().map(|dir| dir.join("nsp-unpacker").join("config.json"))
+    if let Some(legacy) = dirs::config_dir().map(|d| d.join("nsp-unpacker").join("config.json"))
         && legacy.is_file()
     {
         return load_config_from(&legacy);
@@ -110,12 +99,8 @@ pub fn save_config(config: &AppConfig) {
 
 pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "Failed to create config directory {}: {e}",
-                parent.display()
-            )
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -127,44 +112,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_roundtrip() {
+    fn test_config_roundtrip_legacy_and_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nxtract").join("config.json");
         let cfg = AppConfig {
-            keys_path: Some("/home/user/.switch/prod.keys".to_string()),
+            keys_path: Some("/home/user/.switch/prod.keys".into()),
             theme: Some(ThemePref::Dark),
-            last_output: Some("/home/user/Games/Out".to_string()),
-            last_inputs: vec!["/home/user/Games/base.nsp".to_string()],
+            last_output: Some("/home/user/Games/Out".into()),
+            last_inputs: vec!["/home/user/Games/base.nsp".into()],
             cli_path_notice_dismissed: true,
-            managed_cli_path: Some("/home/user/.local/bin/nxtract-cli".to_string()),
+            managed_cli_path: Some("/home/user/.local/bin/nxtract-cli".into()),
         };
         save_config_to(&path, &cfg).unwrap();
-        let loaded = load_config_from(&path);
-        assert_eq!(loaded, cfg);
-    }
+        assert_eq!(load_config_from(&path), cfg);
 
-    #[test]
-    fn test_legacy_config_with_nstool_path_and_system_theme_loads_cleanly() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.json");
+        let legacy = tmp.path().join("legacy.json");
         fs::write(
-            &path,
-            r#"{"nstool_path": "/usr/local/bin/nstool", "keys_path": "/tmp/prod.keys", "theme": "system"}"#,
+            &legacy,
+            r#"{"nstool_path":"/bin/nstool","keys_path":"/tmp/prod.keys","theme":"system"}"#,
         )
         .unwrap();
-        let loaded = load_config_from(&path);
-        assert_eq!(loaded.keys_path.as_deref(), Some("/tmp/prod.keys"));
-        assert_eq!(loaded.theme, None);
-    }
+        let loaded = load_config_from(&legacy);
+        assert_eq!(
+            (loaded.keys_path.as_deref(), loaded.theme),
+            (Some("/tmp/prod.keys"), None)
+        );
 
-    #[test]
-    fn test_missing_or_invalid_config_returns_default() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("missing.json");
-        assert_eq!(load_config_from(&missing), AppConfig::default());
-
+        assert_eq!(
+            load_config_from(&tmp.path().join("missing.json")),
+            AppConfig::default()
+        );
         let broken = tmp.path().join("broken.json");
-        fs::write(&broken, "{ not valid json").unwrap();
+        fs::write(&broken, "{ bad").unwrap();
         assert_eq!(load_config_from(&broken), AppConfig::default());
     }
 }

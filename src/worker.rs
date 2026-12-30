@@ -6,7 +6,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
-
 use nxtract_core::extractor::{
     Extractor, InputBatchKind, ProgressEvent, classify_inputs, expand_user_path,
 };
@@ -30,12 +29,11 @@ enum WorkerMessage {
     Error(String),
 }
 
-fn format_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        let rem = s.len() - i;
-        if i > 0 && rem % 3 == 0 {
+fn format_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -43,52 +41,71 @@ fn format_count(n: usize) -> String {
     out
 }
 
+fn any_prefix(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| text.starts_with(prefix))
+}
+fn any_substr(text: &str, subs: &[&str]) -> bool {
+    subs.iter().any(|sub| text.contains(sub))
+}
+
 fn detect_stage_from_log(line: &str) -> Option<usize> {
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if trimmed.starts_with("Extracting DLC ")
-        || trimmed.starts_with("DLC ")
-        || trimmed.contains("] DLC ")
-        || trimmed.starts_with("Done.")
-    {
+    // Metadata summary lines (`[Title N/M] ...`, `[Package N/M] ...`, `[Snapshot N/M] ...`)
+    // are emitted during Stage 0 before extraction begins and must never advance past Stage 0.
+    if any_prefix(
+        trimmed,
+        &[
+            "[Title ",
+            "[Package ",
+            "[Snapshot ",
+            "[NCZ]",
+            "[NX]",
+            "[NUP]",
+            "[Switch]",
+            "[NSP]",
+            "[NSZ]",
+            "[XCI]",
+            "[XCZ]",
+            "Extracting NSP ",
+            "Extracting Switch ",
+            "Scanning Switch ",
+            "Decompressing ",
+            "Reading title metadata",
+            "Opened ",
+        ],
+    ) || any_substr(
+        trimmed,
+        &[
+            "] Indexing ",
+            "] Unpacking ",
+            "] Extracting ",
+            "] Skipping already unpacked ",
+        ],
+    ) {
+        Some(0)
+    } else if any_prefix(trimmed, &["Extracting DLC ", "DLC ", "Done."]) {
         Some(3)
-    } else if trimmed.contains(": RomFS")
-        || trimmed.starts_with("RomFS:")
+    } else if any_prefix(trimmed, &["RomFS:"])
+        || trimmed.contains(": RomFS")
         || lower.starts_with("[romfs]")
         || (lower.starts_with("[program ") && lower.contains("/ romfs]"))
-        || trimmed.starts_with("Extracting Update ")
-        || trimmed.contains("] Update ")
-        || trimmed.contains("] Standalone Update ")
     {
         Some(2)
-    } else if trimmed.contains(": ExeFS")
-        || trimmed.starts_with("ExeFS:")
+    } else if any_prefix(
+        trimmed,
+        &[
+            "ExeFS:",
+            "Extracting game ",
+            "Extracting Base ",
+            "Extracting Update ",
+            "Extracting Standalone Update ",
+        ],
+    ) || trimmed.contains(": ExeFS")
         || lower.starts_with("[exefs]")
         || (lower.starts_with("[program ") && lower.contains("/ exefs]"))
-        || trimmed.starts_with("Extracting game ")
-        || trimmed.starts_with("Extracting Base ")
     {
         Some(1)
-    } else if trimmed.starts_with("Extracting NSP ")
-        || trimmed.starts_with("Extracting Switch ")
-        || trimmed.starts_with("Scanning Switch ")
-        || trimmed.starts_with("Decompressing NCZ")
-        || trimmed.starts_with("Decompressing ")
-        || trimmed.starts_with("Reading title metadata")
-        || trimmed.starts_with("Opened ")
-        || trimmed.starts_with("[NX]")
-        || trimmed.starts_with("[NUP]")
-        || trimmed.starts_with("[Switch]")
-        || trimmed.starts_with("[NSP]")
-        || trimmed.starts_with("[NSZ]")
-        || trimmed.starts_with("[XCI]")
-        || trimmed.starts_with("[XCZ]")
-        || trimmed.contains("] Indexing ")
-        || trimmed.contains("] Unpacking ")
-        || trimmed.contains("] Extracting ")
-        || trimmed.contains("] Skipping already unpacked ")
-    {
-        Some(0)
     } else {
         None
     }
@@ -97,16 +114,12 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
 fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
     let trimmed = stage.trim();
     let current_lower = current.trim().to_ascii_lowercase();
-    if trimmed.starts_with("Finishing ")
-        || trimmed == "Complete"
-        || trimmed.starts_with("NUP - DLC")
-        || trimmed.starts_with("Extracting DLC")
+    if trimmed == "Complete" || any_prefix(trimmed, &["Finishing ", "NUP - DLC", "Extracting DLC"])
     {
         Some(3)
     } else if trimmed == "RomFS"
         || trimmed.ends_with(": RomFS")
         || trimmed.starts_with("Extracting RomFS")
-        || trimmed.starts_with("Extracting update")
         || current_lower.starts_with("romfs/")
     {
         Some(2)
@@ -116,21 +129,25 @@ fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
         || current_lower.starts_with("exefs/")
     {
         Some(1)
-    } else if trimmed.starts_with("NSP ")
-        || trimmed.starts_with("NSZ ")
-        || trimmed.starts_with("XCI ")
-        || trimmed.starts_with("XCZ ")
-        || trimmed.starts_with("PKG ")
-        || trimmed.starts_with("Counting files: NSP ")
-        || trimmed.starts_with("Counting files: NSZ ")
-        || trimmed.starts_with("Counting files: XCI ")
-        || trimmed.starts_with("Counting files: XCZ ")
-        || trimmed.starts_with("Counting files: PKG ")
-        || trimmed.starts_with("Decompressing NCZ")
-        || trimmed.starts_with("Reading metadata")
-        || trimmed.starts_with("Reading NUP TOC")
-        || trimmed.starts_with("Reading NX archive")
-    {
+    } else if any_prefix(
+        trimmed,
+        &[
+            "NSP ",
+            "NSZ ",
+            "XCI ",
+            "XCZ ",
+            "PKG ",
+            "Counting files: NSP ",
+            "Counting files: NSZ ",
+            "Counting files: XCI ",
+            "Counting files: XCZ ",
+            "Counting files: PKG ",
+            "Decompressing NCZ",
+            "Reading metadata",
+            "Reading NUP TOC",
+            "Reading NX archive",
+        ],
+    ) {
         Some(0)
     } else {
         None
@@ -138,104 +155,85 @@ fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
 }
 
 fn parse_unpack_index(text: &str) -> Option<usize> {
-    // Matches "[3/4] Unpacking ..." or "NSP/NSZ/XCI/XCZ 3/4 - ..."
-    if let Some(rest) = text.trim().strip_prefix('[') {
-        let slash = rest.find('/')?;
-        let n: usize = rest[..slash].parse().ok()?;
-        return n.checked_sub(1);
-    }
     let trimmed = text.trim();
-    let stripped = trimmed.strip_prefix("Counting files: ").unwrap_or(trimmed);
-    let after_prefix = stripped
-        .strip_prefix("NSP ")
-        .or_else(|| stripped.strip_prefix("NSZ "))
-        .or_else(|| stripped.strip_prefix("XCI "))
-        .or_else(|| stripped.strip_prefix("XCZ "))
-        .or_else(|| stripped.strip_prefix("PKG "))?;
-    let slash = after_prefix.find('/')?;
-    let n: usize = after_prefix[..slash].parse().ok()?;
-    n.checked_sub(1)
+    let body = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest
+    } else {
+        let stripped = trimmed.strip_prefix("Counting files: ").unwrap_or(trimmed);
+        ["NSP ", "NSZ ", "XCI ", "XCZ ", "PKG "]
+            .iter()
+            .find_map(|prefix| stripped.strip_prefix(prefix))?
+    };
+    body[..body.find('/')?]
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)
 }
 
 fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
     let mut items = Vec::new();
-    let manifest_path = out_dir.join("extraction.json");
-    if let Ok(raw) = fs::read_to_string(&manifest_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(arr) = val.as_array()
+    if let Ok(raw) = fs::read_to_string(out_dir.join("extraction.json"))
+        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&raw)
     {
         for entry in arr {
-            let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("game");
-            let tid = entry
+            let Some(folder) = entry.get("folder").and_then(|val| val.as_str()) else {
+                continue;
+            };
+            let is_dlc = entry.get("kind").and_then(|val| val.as_str()) == Some("dlc");
+            let title_id = entry
                 .get("title_id")
-                .and_then(|v| v.as_str())
+                .and_then(|val| val.as_str())
                 .unwrap_or("Title");
-            let ver = entry.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let folder = entry.get("folder").and_then(|v| v.as_str());
-            if let Some(folder_str) = folder {
-                let is_dlc = kind == "dlc";
-                let subtitle = if is_dlc {
-                    "DLC · kept separate".to_string()
-                } else if ver > 0 {
-                    format!("Base + update {}", format_title_version(ver))
-                } else {
-                    "Base game".to_string()
-                };
+            let version = entry
+                .get("version")
+                .and_then(|val| val.as_u64())
+                .unwrap_or(0) as u32;
+            let subtitle = if is_dlc {
+                "DLC · kept separate".into()
+            } else if version > 0 {
+                format!("Base + update {}", format_title_version(version))
+            } else {
+                "Base game".into()
+            };
+            items.push(OutputItem {
+                title: format!("Title {title_id}"),
+                subtitle,
+                path: PathBuf::from(folder),
+                is_dlc,
+            });
+        }
+    }
+    if items.is_empty() {
+        for (subdir, title, desc, is_dlc) in [
+            ("base", "Base game", "Extracted from NUP", false),
+            ("updates", "Updates", "Extracted from NUP", false),
+            ("dlc", "DLC", "DLC · kept separate", true),
+            (
+                "programs",
+                "Additional programs",
+                "Multi-program NUP",
+                false,
+            ),
+        ] {
+            let path = out_dir.join(subdir);
+            if path.is_dir() {
                 items.push(OutputItem {
-                    title: format!("Title {tid}"),
-                    subtitle,
-                    path: PathBuf::from(folder_str),
+                    title: title.into(),
+                    subtitle: desc.into(),
+                    path,
                     is_dlc,
                 });
             }
         }
     }
     if items.is_empty() {
-        // Check for standard NUP multi-package folders (base, updates, dlc, programs)
-        let base_dir = out_dir.join("base");
-        if base_dir.is_dir() {
-            items.push(OutputItem {
-                title: "Base game".to_string(),
-                subtitle: "Extracted from NUP".to_string(),
-                path: base_dir,
-                is_dlc: false,
-            });
-        }
-        let updates_dir = out_dir.join("updates");
-        if updates_dir.is_dir() {
-            items.push(OutputItem {
-                title: "Updates".to_string(),
-                subtitle: "Extracted from NUP".to_string(),
-                path: updates_dir,
-                is_dlc: false,
-            });
-        }
-        let dlc_dir = out_dir.join("dlc");
-        if dlc_dir.is_dir() {
-            items.push(OutputItem {
-                title: "DLC".to_string(),
-                subtitle: "DLC · kept separate".to_string(),
-                path: dlc_dir,
-                is_dlc: true,
-            });
-        }
-        let programs_dir = out_dir.join("programs");
-        if programs_dir.is_dir() {
-            items.push(OutputItem {
-                title: "Additional programs".to_string(),
-                subtitle: "Multi-program NUP".to_string(),
-                path: programs_dir,
-                is_dlc: false,
-            });
-        }
-    }
-    if items.is_empty() {
+        let title = out_dir.file_name().map_or_else(
+            || "Output folder".into(),
+            |name| name.to_string_lossy().into_owned(),
+        );
         items.push(OutputItem {
-            title: out_dir
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Output folder".to_string()),
-            subtitle: "Extracted game files".to_string(),
+            title,
+            subtitle: "Extracted game files".into(),
             path: out_dir.to_path_buf(),
             is_dlc: false,
         });
@@ -246,29 +244,26 @@ fn discover_output_items(out_dir: &Path) -> Vec<OutputItem> {
 impl UnpackerApp {
     pub(crate) fn clear_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.log_buffer.clear();
-        self.log_input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-        });
+        self.log_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
     fn sync_log_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.log_buffer.clone();
-        self.log_input.update(cx, |state, cx| {
-            let prev_selections = state.selections();
-            let has_selection = !state.selected_range().is_empty();
-            let prev_scroll_y = state.scroll_y_f64();
-            let content_h = state.content_height_f64();
-            let at_bottom = content_h <= 190.0 || (-prev_scroll_y + 190.0 + 24.0) >= content_h;
-
-            state.set_value(text, window, cx);
-
+        self.log_input.update(cx, |input, cx| {
+            let (selections, has_selection, scroll_y, content_height) = (
+                input.selections(),
+                !input.selected_range().is_empty(),
+                input.scroll_y_f64(),
+                input.content_height_f64(),
+            );
+            let at_bottom = content_height <= 190.0 || (-scroll_y + 214.0) >= content_height;
+            input.set_value(text, window, cx);
             if has_selection {
-                state.set_selections(prev_selections, cx);
-                state.set_scroll_y_f64(prev_scroll_y, cx);
-            } else if at_bottom {
-                state.set_scroll_y_f64(-1.0e9, cx);
+                input.set_selections(selections, cx);
+                input.set_scroll_y_f64(scroll_y, cx);
             } else {
-                state.set_scroll_y_f64(prev_scroll_y, cx);
+                input.set_scroll_y_f64(if at_bottom { -1.0e9 } else { scroll_y }, cx);
             }
         });
     }
@@ -289,19 +284,20 @@ impl UnpackerApp {
     }
 
     pub(crate) fn copy_log(&mut self, cx: &mut Context<Self>) {
-        if !self.log_buffer.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.log_buffer.clone()));
-            self.log_copied = true;
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                let _ = this.update(cx, |app, cx| {
-                    app.log_copied = false;
-                    cx.notify();
-                });
-            })
-            .detach();
+        if self.log_buffer.is_empty() {
+            return;
         }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.log_buffer.clone()));
+        self.log_copied = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.log_copied = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_progress(&mut self, event: ProgressEvent) {
@@ -313,145 +309,128 @@ impl UnpackerApp {
         {
             self.current_stage = stage;
         }
-
+        let pct = event.percentage();
+        self.stage_title = event.stage;
         if let Some((done, total)) = event.byte_progress {
             if total == 0 {
-                self.indeterminate = true;
-                self.progress_value = 0.0;
-                self.percent_text = "…".to_string();
-                self.stage_title = event.stage;
-                self.stage_detail = event.current;
+                (
+                    self.indeterminate,
+                    self.progress_value,
+                    self.percent_text,
+                    self.stage_detail,
+                ) = (true, 0.0, "…".into(), event.current);
                 return;
             }
-            self.indeterminate = false;
-            let pct = event.percentage().unwrap_or(0.0);
-            self.progress_value = pct as f32;
-            self.percent_text = format!("{pct:.0}%");
-            self.stage_title = event.stage;
+            let pct_val = pct.unwrap_or(0.0);
+            (self.indeterminate, self.progress_value, self.percent_text) =
+                (false, pct_val as f32, format!("{pct_val:.0}%"));
             let bytes_text = format!("{} of {}", format_bytes(done), format_bytes(total));
-            if event.current.is_empty() {
-                self.stage_detail = bytes_text;
+            self.stage_detail = if event.current.is_empty() {
+                bytes_text
             } else {
-                self.stage_detail = format!("{bytes_text} · {}", event.current);
-            }
+                format!("{bytes_text} · {}", event.current)
+            };
             return;
         }
-
         let Some(total) = event.total else {
-            self.indeterminate = true;
-            self.progress_value = 0.0;
-            self.percent_text = "…".to_string();
-            self.stage_title = event.stage;
+            (self.indeterminate, self.progress_value, self.percent_text) = (true, 0.0, "…".into());
             self.stage_detail.clear();
             return;
         };
-
-        self.indeterminate = false;
-        let pct = event.percentage().unwrap_or(0.0);
-        self.progress_value = pct as f32;
-        self.percent_text = format!("{pct:.0}%");
-        self.stage_title = event.stage;
-        if event.current.is_empty() {
-            self.stage_detail = format!(
-                "{} of {} files",
-                format_count(event.completed),
-                format_count(total)
-            );
+        let pct_val = pct.unwrap_or(0.0);
+        (self.indeterminate, self.progress_value, self.percent_text) =
+            (false, pct_val as f32, format!("{pct_val:.0}%"));
+        let files_text = format!(
+            "{} of {} files",
+            format_count(event.completed),
+            format_count(total)
+        );
+        self.stage_detail = if event.current.is_empty() {
+            files_text
         } else {
-            let mib = (event.current_bytes as f64) / (1024.0 * 1024.0);
-            self.stage_detail = format!(
-                "{} of {} files · {} ({mib:.1} MiB)",
-                format_count(event.completed),
-                format_count(total),
-                event.current
-            );
-        }
+            format!(
+                "{files_text} · {} ({:.1} MiB)",
+                event.current,
+                (event.current_bytes as f64) / 1048576.0
+            )
+        };
+    }
+
+    fn fail_run(&mut self, detail: String) {
+        self.running = false;
+        self.indeterminate = false;
+        self.elapsed_secs = self
+            .run_started
+            .map_or(0, |started| started.elapsed().as_secs());
+        self.failed_stage = Some(self.current_stage);
+        self.last_error = detail.clone();
+        self.screen = AppScreen::Failed;
+        self.invalidate_resume_cache();
+        self.push_log_line(&detail);
     }
 
     pub(crate) fn start_extraction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
         }
-        let keys_raw = self.keys_input.read(cx).value().to_string();
-        let output_raw = self.output_input.read(cx).value().to_string();
-
-        let batch_kind = classify_inputs(&self.nsp_paths);
-        match batch_kind {
-            InputBatchKind::Empty => {
-                open_notice_dialog(
-                    window,
-                    cx,
-                    "No game files",
-                    "Add at least one supported package file before extracting.",
-                );
-                return;
-            }
-            InputBatchKind::Mixed => {
-                open_notice_dialog(
-                    window,
-                    cx,
-                    "Mixed file types",
-                    "Cannot mix Switch packages, NUP archives, and NX archives in the same extraction run. Extract them separately.",
-                );
-                return;
-            }
-            InputBatchKind::Unsupported => {
-                open_notice_dialog(
-                    window,
-                    cx,
-                    "Unsupported files",
-                    "All inputs must be supported Switch package files.",
-                );
-                return;
-            }
-            InputBatchKind::SwitchPackages | InputBatchKind::NupOnly | InputBatchKind::NxOnly => {}
+        let (keys_raw, output_raw) = (
+            self.keys_input.read(cx).value().to_string(),
+            self.output_input.read(cx).value().to_string(),
+        );
+        let batch = classify_inputs(&self.nsp_paths);
+        let err_notice = match batch {
+            InputBatchKind::Empty => Some((
+                "No game files",
+                "Add at least one supported package file before extracting.",
+            )),
+            InputBatchKind::Mixed => Some((
+                "Mixed file types",
+                "Cannot mix Switch packages, NUP archives, and NX archives in the same extraction run. Extract them separately.",
+            )),
+            InputBatchKind::Unsupported => Some((
+                "Unsupported files",
+                "All inputs must be supported Switch package files.",
+            )),
+            _ => None,
+        };
+        if let Some((title, detail)) = err_notice {
+            open_notice_dialog(window, cx, title, detail);
+            return;
         }
 
-        let requires_nsp_tools = batch_kind == InputBatchKind::SwitchPackages;
-        let mut missing = Vec::new();
-        if requires_nsp_tools && keys_raw.trim().is_empty() {
-            missing.push("prod.keys");
-        }
-        if output_raw.trim().is_empty() {
-            missing.push("an output folder");
-        }
-        if !missing.is_empty() {
-            let (title, detail) = match missing.as_slice() {
-                [only] => (
-                    if *only == "an output folder" {
-                        "Missing output folder"
-                    } else {
-                        "Missing path"
-                    },
-                    format!("Choose {only} before extracting."),
-                ),
-                [a, b] => (
+        let need_keys = batch == InputBatchKind::SwitchPackages;
+        let missing_keys = need_keys && keys_raw.trim().is_empty();
+        let missing_output = output_raw.trim().is_empty();
+        if missing_keys || missing_output {
+            let (title, detail) = match (missing_keys, missing_output) {
+                (true, true) => (
                     "Missing paths",
-                    format!("Choose {a} and {b} before extracting."),
+                    "Choose prod.keys and an output folder before extracting.",
                 ),
+                (true, false) => ("Missing path", "Choose prod.keys before extracting."),
                 _ => (
-                    "Missing paths",
-                    "Choose prod.keys and an output folder before extracting.".to_string(),
+                    "Missing output folder",
+                    "Choose an output folder before extracting.",
                 ),
             };
             open_notice_dialog(window, cx, title, detail);
             return;
         }
 
-        let keys = expand_user_path(&keys_raw);
-        let output = expand_user_path(&output_raw);
-        let inputs = self.nsp_paths.clone();
-        self.pending_session = if requires_nsp_tools {
-            Some((
-                output_raw.trim().to_string(),
+        let (keys, output, inputs) = (
+            expand_user_path(&keys_raw),
+            expand_user_path(&output_raw),
+            self.nsp_paths.clone(),
+        );
+        self.pending_session = need_keys.then(|| {
+            (
+                output_raw.trim().into(),
                 inputs
                     .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
+                    .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
-            ))
-        } else {
-            None
-        };
+            )
+        });
         self.persist_config(cx);
 
         self.last_run_entries = analyze_nsp_entries(&inputs, &self.nup_cache);
@@ -461,8 +440,8 @@ impl UnpackerApp {
         self.cancelled.store(false, Ordering::SeqCst);
         self.indeterminate = true;
         self.progress_value = 0.0;
-        self.percent_text = "…".to_string();
-        self.stage_title = "Preparing extraction…".to_string();
+        self.percent_text = "…".into();
+        self.stage_title = "Preparing extraction…".into();
         self.stage_detail.clear();
         self.current_stage = 0;
         self.active_unpack_index = Some(0);
@@ -478,10 +457,8 @@ impl UnpackerApp {
 
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
         let cancelled = self.cancelled.clone();
-
         thread::spawn(move || {
-            let log_tx = tx.clone();
-            let prog_tx = tx.clone();
+            let (log_tx, progress_tx) = (tx.clone(), tx.clone());
             let mut extractor = Extractor::new(
                 keys,
                 output.clone(),
@@ -490,24 +467,18 @@ impl UnpackerApp {
                     let _ = log_tx.send(WorkerMessage::Log(line));
                 },
                 move |event| {
-                    let _ = prog_tx.send(WorkerMessage::Progress(event));
+                    let _ = progress_tx.send(WorkerMessage::Progress(event));
                 },
             );
-            match extractor.extract(&inputs) {
-                Ok(()) => {
-                    let _ = tx.send(WorkerMessage::Done(output));
-                }
-                Err(detail) => {
-                    let _ = tx.send(WorkerMessage::Error(detail));
-                }
-            }
+            let _ = tx.send(match extractor.extract(&inputs) {
+                Ok(()) => WorkerMessage::Done(output),
+                Err(detail) => WorkerMessage::Error(detail),
+            });
         });
 
-        let window_handle = window.window_handle();
-        let cancelled_for_ui = self.cancelled.clone();
+        let (window_handle, cancel_ui) = (window.window_handle(), self.cancelled.clone());
         cx.spawn(async move |this, cx| {
-            let mut finished = false;
-            let mut received_terminal = false;
+            let (mut finished, mut terminal) = (false, false);
             while !finished {
                 let mut batch = Vec::new();
                 loop {
@@ -520,9 +491,8 @@ impl UnpackerApp {
                         }
                     }
                 }
-
                 if !batch.is_empty() {
-                    let update_res = window_handle.update(cx, |_, window, cx| {
+                    let res = window_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
                             let mut log_dirty = false;
                             for msg in batch {
@@ -532,46 +502,30 @@ impl UnpackerApp {
                                         log_dirty = true;
                                     }
                                     WorkerMessage::Progress(event) => app.apply_progress(event),
-                                    WorkerMessage::Done(out_dir) => {
+                                    WorkerMessage::Done(dir) => {
                                         app.running = false;
                                         app.indeterminate = false;
                                         app.progress_value = 100.0;
-                                        app.percent_text = "100%".to_string();
+                                        app.percent_text = "100%".into();
                                         app.current_stage = 3;
                                         app.elapsed_secs = app
                                             .run_started
-                                            .map(|t| t.elapsed().as_secs())
-                                            .unwrap_or(0);
-                                        app.output_items = discover_output_items(&out_dir);
-                                        app.last_output_dir = Some(out_dir);
+                                            .map_or(0, |started| started.elapsed().as_secs());
+                                        app.output_items = discover_output_items(&dir);
+                                        app.last_output_dir = Some(dir);
                                         app.pending_session = None;
                                         app.persist_config(cx);
                                         app.screen = AppScreen::Finished;
                                         app.invalidate_resume_cache();
-                                        finished = true;
-                                        received_terminal = true;
-                                        let done_msg = format!(
+                                        (finished, terminal, log_dirty) = (true, true, true);
+                                        app.push_log_line(&format!(
                                             "Done in {}",
                                             format_duration_secs(app.elapsed_secs)
-                                        );
-                                        app.push_log_line(&done_msg);
-                                        log_dirty = true;
+                                        ));
                                     }
                                     WorkerMessage::Error(detail) => {
-                                        app.running = false;
-                                        app.indeterminate = false;
-                                        app.elapsed_secs = app
-                                            .run_started
-                                            .map(|t| t.elapsed().as_secs())
-                                            .unwrap_or(0);
-                                        app.failed_stage = Some(app.current_stage);
-                                        app.last_error = detail.clone();
-                                        app.screen = AppScreen::Failed;
-                                        app.invalidate_resume_cache();
-                                        finished = true;
-                                        received_terminal = true;
-                                        app.push_log_line(&detail);
-                                        log_dirty = true;
+                                        app.fail_run(detail);
+                                        (finished, terminal, log_dirty) = (true, true, true);
                                     }
                                 }
                             }
@@ -581,26 +535,16 @@ impl UnpackerApp {
                             cx.notify();
                         });
                     });
-                    if update_res.is_err() {
-                        cancelled_for_ui.store(true, Ordering::SeqCst);
+                    if res.is_err() {
+                        cancel_ui.store(true, Ordering::SeqCst);
                         break;
                     }
                 }
-
-                if finished && !received_terminal {
+                if finished && !terminal {
                     let _ = window_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
                             if app.running {
-                                let detail = "Extraction worker stopped unexpectedly.".to_string();
-                                app.running = false;
-                                app.indeterminate = false;
-                                app.elapsed_secs =
-                                    app.run_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                                app.failed_stage = Some(app.current_stage);
-                                app.last_error = detail.clone();
-                                app.screen = AppScreen::Failed;
-                                app.invalidate_resume_cache();
-                                app.push_log_line(&detail);
+                                app.fail_run("Extraction worker stopped unexpectedly.".into());
                                 app.sync_log_input(window, cx);
                                 cx.notify();
                             }
@@ -608,7 +552,6 @@ impl UnpackerApp {
                     });
                     break;
                 }
-
                 if !finished {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
@@ -622,8 +565,70 @@ impl UnpackerApp {
     pub(crate) fn cancel_extraction(&mut self, cx: &mut Context<Self>) {
         if self.running {
             self.cancelled.store(true, Ordering::SeqCst);
-            self.stage_title = "Cancelling…".to_string();
+            self.stage_title = "Cancelling…".into();
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_stage_from_log, detect_stage_from_progress};
+
+    #[test]
+    fn test_metadata_summary_lines_stay_in_stage_zero() {
+        for line in [
+            "  [Title 1/4] Base 0100A78021ADE000 v524288 -> /out",
+            "  [Title 2/4] DLC 0100A78021ADF003 v0 -> /out/DLC/0100A78021ADF003",
+            "  [Package 1/2] Base 0400A3A01EE4C000 v0 -> /out/base",
+            "  [Package 2/2] DLC 0400A3A01EE4D001 v0 -> /out/dlc/0400A3A01EE4D001/0",
+            "  [Package 1/1] Update 0400486024DEC000 v131072 -> /out/updates/131072",
+            "  [Snapshot 2/3] Update 01001340271EC000 v65536 [native]",
+            "  [Snapshot 2/2] DLC 0400A3A01EE4D001 v0 -> /out/dlc/0400A3A01EE4D001/0",
+            "[NCZ] Decompressing 2 files (2 parallel)",
+            "  Decompressing Base (abc.ncz, 2.01 GB)...",
+        ] {
+            assert_eq!(detect_stage_from_log(line), Some(0), "line: {line}");
+        }
+    }
+
+    #[test]
+    fn test_stage_progression_log_and_progress() {
+        assert_eq!(detect_stage_from_log("  [exefs] 5 files (104 MB)"), Some(1));
+        assert_eq!(
+            detect_stage_from_log("Extracting Base 0100 -> /out"),
+            Some(1)
+        );
+        assert_eq!(
+            detect_stage_from_log("Extracting Update 0400 v131072 -> /out"),
+            Some(1)
+        );
+        assert_eq!(
+            detect_stage_from_log("  [romfs] 1330 files (4.20 GB, BKTR patched)"),
+            Some(2)
+        );
+        assert_eq!(
+            detect_stage_from_log("Extracting DLC 0100A78021ADF003 v0 -> /out/DLC"),
+            Some(3)
+        );
+        assert_eq!(detect_stage_from_log("Done. Extracted 223 files."), Some(3));
+
+        assert_eq!(
+            detect_stage_from_progress("Decompressing NCZ (1/2)", "Base (15%)"),
+            Some(0)
+        );
+        assert_eq!(
+            detect_stage_from_progress("Extracting ExeFS…", "exefs/main"),
+            Some(1)
+        );
+        assert_eq!(
+            detect_stage_from_progress("Extracting RomFS…", "romfs/data"),
+            Some(2)
+        );
+        assert_eq!(
+            detect_stage_from_progress("Extracting DLC…", "romfs/a"),
+            Some(3)
+        );
+        assert_eq!(detect_stage_from_progress("Complete", ""), Some(3));
     }
 }

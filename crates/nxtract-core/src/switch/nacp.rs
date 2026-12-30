@@ -4,14 +4,13 @@ use std::path::Path;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 
-pub const NACP_SIZE: usize = 0x4000;
-const LANG_COUNT: usize = 16;
-const LANG_ENTRY_SIZE: usize = 0x300;
-const TITLES_DATA_FORMAT_OFFSET: usize = 0x3215;
-const TITLES_SECTION_SIZE: usize = 0x3000;
-const MAX_DECOMPRESSED_TITLES_SIZE: usize = 32 * LANG_ENTRY_SIZE;
+use crate::switch::io::{BoolErr, StrErr, cstr, le_u16, le_u32, le_u64};
 
-pub const NACP_LANGUAGES: [&str; LANG_COUNT] = [
+pub const NACP_SIZE: usize = 0x4000;
+const LANG_ENTRY_SZ: usize = 0x300;
+const MAX_DECOMP: u64 = 32 * LANG_ENTRY_SZ as u64;
+
+pub const NACP_LANGUAGES: [&str; 16] = [
     "AmericanEnglish",
     "BritishEnglish",
     "Japanese",
@@ -37,7 +36,6 @@ pub struct NacpTitle {
     pub publisher: String,
 }
 
-/// Parsed Nintendo Switch `control.nacp` (`0x4000` bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nacp {
     pub titles: Vec<NacpTitle>,
@@ -51,164 +49,127 @@ pub struct Nacp {
     pub product_code: String,
 }
 
-fn read_nul_utf8(slice: &[u8]) -> String {
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).trim().to_string()
-}
-
-fn parse_title_entries(buf: &[u8]) -> Vec<NacpTitle> {
-    let mut titles = Vec::new();
-    for (i, &lang) in NACP_LANGUAGES.iter().enumerate() {
-        let base = i * LANG_ENTRY_SIZE;
-        if base + LANG_ENTRY_SIZE > buf.len() {
-            break;
-        }
-        let name = read_nul_utf8(&buf[base..base + 0x200]);
-        let publisher = read_nul_utf8(&buf[base + 0x200..base + 0x300]);
-        if !name.is_empty() || !publisher.is_empty() {
-            titles.push(NacpTitle {
-                language: lang,
+fn parse_titles(buf: &[u8]) -> Vec<NacpTitle> {
+    NACP_LANGUAGES
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &language)| {
+            let base = idx * LANG_ENTRY_SZ;
+            let entry = buf.get(base..base + LANG_ENTRY_SZ)?;
+            let (name, publisher) = (
+                cstr(&entry[..0x200]).trim().to_string(),
+                cstr(&entry[0x200..]).trim().to_string(),
+            );
+            (!name.is_empty() || !publisher.is_empty()).then_some(NacpTitle {
+                language,
                 name,
                 publisher,
-            });
-        }
-    }
-    titles
+            })
+        })
+        .collect()
 }
 
-fn decompress_format1_titles(section: &[u8]) -> Option<Vec<u8>> {
-    if section.len() < 2 {
-        return None;
-    }
-    let data_size = u16::from_le_bytes(section[0..2].try_into().ok()?) as usize;
-    let payload = section.get(2..2 + data_size)?;
-
+fn decompress_fmt1(sec: &[u8]) -> Option<Vec<u8>> {
+    let payload = sec.get(2..2 + le_u16(sec, 0) as usize)?;
     let mut out = Vec::new();
-    let mut raw = DeflateDecoder::new(payload).take(MAX_DECOMPRESSED_TITLES_SIZE as u64);
-    if raw.read_to_end(&mut out).is_ok() && !out.is_empty() {
+    if DeflateDecoder::new(payload)
+        .take(MAX_DECOMP)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty()
+    {
         return Some(out);
     }
-
     out.clear();
-    let mut zlib = ZlibDecoder::new(payload).take(MAX_DECOMPRESSED_TITLES_SIZE as u64);
-    if zlib.read_to_end(&mut out).is_ok() && !out.is_empty() {
-        return Some(out);
-    }
-    None
+    (ZlibDecoder::new(payload)
+        .take(MAX_DECOMP)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty())
+    .then_some(out)
 }
 
 impl Nacp {
     pub fn parse(data: &[u8]) -> Result<Self, String> {
-        if data.len() < NACP_SIZE {
-            return Err(format!(
-                "Truncated NACP: expected 0x{NACP_SIZE:X} bytes, got 0x{:X}",
-                data.len()
-            ));
-        }
-
-        let titles_data_format = data[TITLES_DATA_FORMAT_OFFSET];
-        let titles = match titles_data_format {
-            0 => parse_title_entries(&data[..TITLES_SECTION_SIZE]),
-            1 => decompress_format1_titles(&data[..TITLES_SECTION_SIZE])
-                .map(|buf| parse_title_entries(&buf))
+        (data.len() >= NACP_SIZE).or_err("Truncated NACP")?;
+        let titles = match data[0x3215] {
+            0 => parse_titles(&data[..0x3000]),
+            1 => decompress_fmt1(&data[..0x3000])
+                .map(|raw| parse_titles(&raw))
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-
-        let supported_language_flag = u32::from_le_bytes(data[0x302C..0x3030].try_into().unwrap());
-        let display_version = read_nul_utf8(&data[0x3060..0x3070]);
-        let add_on_content_base_id = u64::from_le_bytes(data[0x3070..0x3078].try_into().unwrap());
-        let save_data_owner_id = u64::from_le_bytes(data[0x3078..0x3080].try_into().unwrap());
-        let user_account_save_data_size =
-            u64::from_le_bytes(data[0x3080..0x3088].try_into().unwrap());
-        let user_account_save_data_journal_size =
-            u64::from_le_bytes(data[0x3088..0x3090].try_into().unwrap());
-        let presence_group_id = u64::from_le_bytes(data[0x30B0..0x30B8].try_into().unwrap());
-        let product_code = read_nul_utf8(&data[0x30F0..0x30F8]);
-
         Ok(Self {
             titles,
-            supported_language_flag,
-            display_version,
-            add_on_content_base_id,
-            save_data_owner_id,
-            user_account_save_data_size,
-            user_account_save_data_journal_size,
-            presence_group_id,
-            product_code,
+            supported_language_flag: le_u32(data, 0x302C),
+            display_version: cstr(&data[0x3060..0x3070]).trim().to_string(),
+            add_on_content_base_id: le_u64(data, 0x3070),
+            save_data_owner_id: le_u64(data, 0x3078),
+            user_account_save_data_size: le_u64(data, 0x3080),
+            user_account_save_data_journal_size: le_u64(data, 0x3088),
+            presence_group_id: le_u64(data, 0x30B0),
+            product_code: cstr(&data[0x30F0..0x30F8]).trim().to_string(),
         })
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        Self::parse(&data)
+        Self::parse(&fs::read(path).ctx("read NACP")?)
     }
 
-    /// Preferred display `(name, publisher)` (AmericanEnglish → BritishEnglish → first non-empty).
     pub fn primary_title(&self) -> Option<(&str, &str)> {
-        self.titles
+        ["AmericanEnglish", "BritishEnglish"]
             .iter()
-            .find(|t| t.language == "AmericanEnglish" && !t.name.is_empty())
-            .or_else(|| {
+            .find_map(|&lang| {
                 self.titles
                     .iter()
-                    .find(|t| t.language == "BritishEnglish" && !t.name.is_empty())
+                    .find(|title| title.language == lang && !title.name.is_empty())
             })
-            .or_else(|| self.titles.iter().find(|t| !t.name.is_empty()))
-            .map(|t| (t.name.as_str(), t.publisher.as_str()))
+            .or_else(|| self.titles.iter().find(|title| !title.name.is_empty()))
+            .map(|title| (title.name.as_str(), title.publisher.as_str()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
 
     #[test]
-    fn test_nacp_parse_and_primary_title() {
+    fn test_nacp_parse_raw_and_compressed() {
         let mut raw = vec![0u8; NACP_SIZE];
-        // AmericanEnglish (index 0)
         raw[0..10].copy_from_slice(b"Test Title");
         raw[0x200..0x209].copy_from_slice(b"Test Corp");
-        // Japanese (index 2)
-        let jp = 2 * LANG_ENTRY_SIZE;
-        raw[jp..jp + 4].copy_from_slice(b"Test");
+        raw[2 * LANG_ENTRY_SZ..2 * LANG_ENTRY_SZ + 4].copy_from_slice(b"Test");
         raw[0x3060..0x3065].copy_from_slice(b"1.2.3");
         raw[0x3078..0x3080].copy_from_slice(&0x0100_0000_0001_0000u64.to_le_bytes());
-
-        let nacp = Nacp::parse(&raw).unwrap();
-        assert_eq!(nacp.primary_title(), Some(("Test Title", "Test Corp")));
-        assert_eq!(nacp.display_version, "1.2.3");
-        assert_eq!(nacp.save_data_owner_id, 0x0100_0000_0001_0000);
-        assert_eq!(nacp.titles.len(), 2);
-    }
-
-    #[test]
-    fn test_nacp_parse_format1_compressed_titles() {
-        use flate2::Compression;
-        use flate2::write::DeflateEncoder;
-        use std::io::Write;
-
-        let mut uncompressed = vec![0u8; LANG_COUNT * LANG_ENTRY_SIZE];
-        let title = b"The Legend of Zelda: Breath of the Wild";
-        let publisher = b"Nintendo";
-        uncompressed[..title.len()].copy_from_slice(title);
-        uncompressed[0x200..0x200 + publisher.len()].copy_from_slice(publisher);
-
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&uncompressed).unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let mut raw = vec![0u8; NACP_SIZE];
-        raw[0..2].copy_from_slice(&(compressed.len() as u16).to_le_bytes());
-        raw[2..2 + compressed.len()].copy_from_slice(&compressed);
-        raw[0x3060..0x3065].copy_from_slice(b"1.9.0");
-        raw[TITLES_DATA_FORMAT_OFFSET] = 1;
-
-        let nacp = Nacp::parse(&raw).unwrap();
+        let n = Nacp::parse(&raw).unwrap();
+        assert_eq!(n.primary_title(), Some(("Test Title", "Test Corp")));
         assert_eq!(
-            nacp.primary_title(),
+            (
+                n.display_version.as_str(),
+                n.save_data_owner_id,
+                n.titles.len()
+            ),
+            ("1.2.3", 0x0100_0000_0001_0000, 2)
+        );
+
+        let mut unc = vec![0u8; 16 * LANG_ENTRY_SZ];
+        unc[..39].copy_from_slice(b"The Legend of Zelda: Breath of the Wild");
+        unc[0x200..0x208].copy_from_slice(b"Nintendo");
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&unc).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut raw2 = vec![0u8; NACP_SIZE];
+        raw2[..2].copy_from_slice(&(comp.len() as u16).to_le_bytes());
+        raw2[2..2 + comp.len()].copy_from_slice(&comp);
+        raw2[0x3060..0x3065].copy_from_slice(b"1.9.0");
+        raw2[0x3215] = 1;
+        let n2 = Nacp::parse(&raw2).unwrap();
+        assert_eq!(
+            n2.primary_title(),
             Some(("The Legend of Zelda: Breath of the Wild", "Nintendo"))
         );
-        assert_eq!(nacp.display_version, "1.9.0");
+        assert_eq!(n2.display_version, "1.9.0");
     }
 }

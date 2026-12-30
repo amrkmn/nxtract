@@ -1,33 +1,25 @@
-use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::components::build_path_tooltip;
+use crate::UnpackerApp;
+use crate::components::{build_path_tooltip, page_body, txt, txt_mono, txt_semi};
 use crate::ui::{ICON_FOLDER, UiPalette, icon_svg};
-use crate::{MONO_FONT_FAMILY, UnpackerApp};
 
 impl UnpackerApp {
     pub(crate) fn render_extracting_body(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
-        let pct_width = if self.indeterminate {
+        let bar_fraction = if self.indeterminate {
             0.22
         } else {
             (self.progress_value / 100.0).clamp(0.02, 1.0)
         };
-        let out_display = self
+        let output_display = self
             .last_output_dir
             .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let out_tip = out_display.clone();
-        let out_tip_pal = *pal;
+            .map_or(String::new(), |path| path.display().to_string());
+        let (output_tip, tip_pal) = (output_display.clone(), *pal);
 
-        v_flex()
-            .w_full()
-            .min_h_full()
-            .gap(px(18.0))
-            .px(px(32.0))
-            .py(px(18.0))
-            // Progress card
+        page_body()
             .child(
                 v_flex()
                     .w_full()
@@ -43,22 +35,12 @@ impl UnpackerApp {
                             .justify_between()
                             .gap_3()
                             .child(
-                                div()
+                                txt_semi(16.0, pal.text, self.stage_title.clone())
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(16.0))
-                                    .font_semibold()
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(self.stage_title.clone()),
+                                    .truncate(),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(22.0))
-                                    .font_semibold()
-                                    .text_color(pal.text)
-                                    .child(self.percent_text.clone()),
-                            ),
+                            .child(txt_semi(22.0, pal.text, self.percent_text.clone())),
                     )
                     .child(
                         div()
@@ -70,18 +52,16 @@ impl UnpackerApp {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(pct_width))
+                                    .w(relative(bar_fraction))
                                     .rounded(px(4.0))
                                     .bg(pal.progress),
                             ),
                     )
                     .child(self.render_stage_bars(pal, None, false)),
             )
-            // Compact file status card
             .when(!self.last_run_entries.is_empty(), |el| {
                 el.child(self.render_run_file_card(pal, false))
             })
-            // Output path strip
             .child(
                 h_flex()
                     .id("extracting-output-strip")
@@ -95,31 +75,18 @@ impl UnpackerApp {
                     .border_1()
                     .border_color(pal.divider)
                     .tooltip(move |window, cx| {
-                        build_path_tooltip(
-                            "Output folder",
-                            out_tip.clone(),
-                            out_tip_pal,
-                            window,
-                            cx,
-                        )
+                        build_path_tooltip("Output folder", output_tip.clone(), tip_pal, window, cx)
                     })
                     .child(icon_svg(ICON_FOLDER, 14.0, pal.text_muted))
                     .child(
-                        div()
+                        txt_mono(12.0, pal.text_secondary, output_display)
                             .flex_1()
                             .min_w_0()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(12.0))
-                            .text_color(pal.text_secondary)
-                            .truncate()
-                            .child(out_display),
+                            .truncate(),
                     )
                     .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(pal.text_muted)
-                            .flex_shrink_0()
-                            .child("Working files kept if cancelled"),
+                        txt(12.0, pal.text_muted, "Working files kept if cancelled")
+                            .flex_shrink_0(),
                     ),
             )
             .child(self.render_log_section(pal, cx))

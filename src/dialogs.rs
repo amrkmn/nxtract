@@ -1,7 +1,7 @@
 use gpui_kit::component::{
     Disableable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    dialog::{DialogDescription, DialogFooter},
+    dialog::{Dialog, DialogDescription, DialogFooter},
     h_flex,
     input::{Input, Textarea, TextareaState},
     label::Label,
@@ -18,9 +18,19 @@ const NSTOOL_LICENSE: &str = include_str!("../licenses/NSTool-MIT.txt");
 const NXFORMAT_LICENSE: &str = include_str!("../licenses/NXFormat-MIT.txt");
 const GEIST_LICENSE: &str = include_str!("../licenses/Geist-OFL.txt");
 
-fn clickable_button(id: impl Into<ElementId>, disabled: bool) -> Button {
-    let btn = Button::new(id).disabled(disabled);
-    if disabled { btn } else { btn.cursor_pointer() }
+fn btn(id: &'static str, label: &'static str) -> Button {
+    Button::new(id)
+        .disabled(false)
+        .cursor_pointer()
+        .label(label)
+}
+
+fn base_dialog(dialog: Dialog, title: impl Into<SharedString>) -> Dialog {
+    dialog
+        .title(title.into())
+        .overlay(true)
+        .overlay_closable(true)
+        .close_button(false)
 }
 
 pub(crate) fn open_notice_dialog(
@@ -29,23 +39,15 @@ pub(crate) fn open_notice_dialog(
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
 ) {
-    let title: SharedString = title.into();
-    let description: SharedString = description.into();
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog
-            .title(title.clone())
-            .overlay(true)
-            .overlay_closable(true)
-            .close_button(false)
+    let (title, description): (SharedString, SharedString) = (title.into(), description.into());
+    window.open_dialog(cx, move |d, _, _| {
+        base_dialog(d, title.clone())
             .child(DialogDescription::new().child(description.clone()))
             .footer(
                 DialogFooter::new().child(
-                    clickable_button("notice-ok", false)
-                        .label("OK")
+                    btn("notice-ok", "OK")
                         .primary()
-                        .on_click(|_, window, cx| {
-                            window.close_dialog(cx);
-                        }),
+                        .on_click(|_, w, cx| w.close_dialog(cx)),
                 ),
             )
     });
@@ -53,76 +55,61 @@ pub(crate) fn open_notice_dialog(
 
 impl UnpackerApp {
     pub(crate) fn open_paste_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paste_state = cx.new(|cx| {
+        let state = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("One path per line (quoted paths accepted)")
         });
         let app = cx.entity().downgrade();
+        let submit = move |textarea: &Entity<TextareaState>,
+                           app: &WeakEntity<Self>,
+                           window: &mut Window,
+                           cx: &mut App| {
+            let parsed = parse_nsp_paths(&textarea.read(cx).value());
+            if let Some(entity) = app.upgrade() {
+                entity.update(cx, |this, cx| this.push_nsp_paths(parsed, window, cx));
+            }
+        };
         window.open_dialog(cx, move |dialog, _, _| {
-            let paste_for_ok = paste_state.clone();
-            let app_for_ok = app.clone();
-            let paste_for_btn = paste_state.clone();
-            let app_for_btn = app.clone();
-            dialog
-                .title("Paste game file paths")
-                .overlay(true)
-                .overlay_closable(true)
-                .close_button(false)
+            let (ok_state, ok_app) = (state.clone(), app.clone());
+            let (btn_state, btn_app) = (state.clone(), app.clone());
+            base_dialog(dialog, "Paste game file paths")
                 .w(px(620.0))
-                .child(Textarea::new(&paste_state).h(px(200.0)))
+                .child(Textarea::new(&state).h(px(200.0)))
                 .on_ok(move |_, window, cx| {
-                    let raw = paste_for_ok.read(cx).value().to_string();
-                    let parsed = parse_nsp_paths(&raw);
-                    if let Some(app) = app_for_ok.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.push_nsp_paths(parsed, window, cx);
-                        });
-                    }
+                    submit(&ok_state, &ok_app, window, cx);
                     true
                 })
                 .footer(
                     DialogFooter::new()
                         .child(
-                            clickable_button("paste-cancel", false)
-                                .label("Cancel")
-                                .on_click(|_, window, cx| {
-                                    window.close_dialog(cx);
-                                }),
+                            btn("paste-cancel", "Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(
-                            clickable_button("paste-ok", false)
-                                .label("Add files")
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    let raw = paste_for_btn.read(cx).value().to_string();
-                                    let parsed = parse_nsp_paths(&raw);
-                                    if let Some(app) = app_for_btn.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.push_nsp_paths(parsed, window, cx);
-                                        });
-                                    }
-                                    window.close_dialog(cx);
-                                }),
-                        ),
+                        .child(btn("paste-ok", "Add files").primary().on_click(
+                            move |_, window, cx| {
+                                submit(&btn_state, &btn_app, window, cx);
+                                window.close_dialog(cx);
+                            },
+                        )),
                 )
         });
     }
 
     pub(crate) fn open_tools_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let keys_input = self.keys_input.clone();
-        let app_weak = cx.entity().downgrade();
+        let keys = self.keys_input.clone();
+        let app = cx.entity().downgrade();
+        let save = |app: &WeakEntity<Self>, cx: &mut App| {
+            if let Some(entity) = app.upgrade() {
+                entity.update(cx, |this, cx| {
+                    this.persist_config(cx);
+                    cx.notify();
+                });
+            }
+        };
 
         window.open_dialog(cx, move |dialog, _, _| {
-            let keys_for_browse = keys_input.clone();
-            let app_for_keys = app_weak.clone();
-            let app_for_auto = app_weak.clone();
-            let app_for_done = app_weak.clone();
-            let keys_for_auto = keys_input.clone();
-
-            dialog
-                .title("Keys")
-                .overlay(true)
-                .overlay_closable(true)
-                .close_button(false)
+            let (keys_browse, keys_detect) = (keys.clone(), keys.clone());
+            let (app_browse, app_detect, app_done) = (app.clone(), app.clone(), app.clone());
+            base_dialog(dialog, "Keys")
                 .w(px(620.0))
                 .child(
                     v_flex().gap_3().child(
@@ -133,103 +120,79 @@ impl UnpackerApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().flex_1().child(Input::new(&keys_input)))
-                                    .child(
-                                        clickable_button("dlg-browse-keys", false)
-                                            .label("Browse…")
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(app) = app_for_keys.upgrade() {
-                                                    app.update(cx, |this, cx| {
-                                                        this.browse_path(
-                                                            keys_for_browse.clone(),
-                                                            false,
-                                                            true,
-                                                            "Select prod.keys",
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
-                                    ),
+                                    .child(div().flex_1().child(Input::new(&keys)))
+                                    .child(btn("dlg-browse-keys", "Browse…").on_click(
+                                        move |_, window, cx| {
+                                            if let Some(entity) = app_browse.upgrade() {
+                                                entity.update(cx, |this, cx| {
+                                                    this.browse_path(
+                                                        keys_browse.clone(),
+                                                        false,
+                                                        true,
+                                                        "Select prod.keys",
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        },
+                                    )),
                             ),
                     ),
                 )
                 .footer(
                     DialogFooter::new()
-                        .child(
-                            clickable_button("dlg-auto-detect", false)
-                                .label("Auto-detect")
-                                .on_click(move |_, window, cx| {
-                                    if let Some(k) = detect_prod_keys() {
-                                        let s = k.to_string_lossy().into_owned();
-                                        keys_for_auto
-                                            .update(cx, |st, cx| st.set_value(s, window, cx));
-                                    }
-                                    if let Some(app) = app_for_auto.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.persist_config(cx);
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            clickable_button("dlg-tools-done", false)
-                                .label("Done")
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    if let Some(app) = app_for_done.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.persist_config(cx);
-                                            cx.notify();
-                                        });
-                                    }
-                                    window.close_dialog(cx);
-                                }),
-                        ),
+                        .child(btn("dlg-auto-detect", "Auto-detect").on_click(
+                            move |_, window, cx| {
+                                if let Some(detected) = detect_prod_keys() {
+                                    keys_detect.update(cx, |input, cx| {
+                                        input.set_value(
+                                            detected.to_string_lossy().into_owned(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }
+                                save(&app_detect, cx);
+                            },
+                        ))
+                        .child(btn("dlg-tools-done", "Done").primary().on_click(
+                            move |_, window, cx| {
+                                save(&app_done, cx);
+                                window.close_dialog(cx);
+                            },
+                        )),
                 )
         });
     }
 
     pub(crate) fn open_credits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let credits_body = format!(
+        let body = format!(
             "{APP_NAME} {APP_VERSION}\n\
             Nintendo Switch package extractor.\n\
             Cross-platform Rust/GPUI rewrite following https://github.com/adombs/nsp-unpacker\n\
             Original NSP Unpacker copyright (c) 2026 adombs (MIT License).\n\
             This is an independent project and is not affiliated with or endorsed by the original author.\n\n\
             Format design inspired by Switchbrew specifications, NSTool (MIT License), and NXFormat (MIT License).\n\n\
-            --- NXtract license ---\n\n\
-            {}\n\n\
-            --- NSTool-MIT.txt ---\n\n\
-            {}\n\n\
-            --- NXFormat-MIT.txt ---\n\n\
-            {}\n\n\
-            --- Geist-OFL.txt ---\n\n\
-            {}",
+            --- NXtract license ---\n\n{}\n\n\
+            --- NSTool-MIT.txt ---\n\n{}\n\n\
+            --- NXFormat-MIT.txt ---\n\n{}\n\n\
+            --- Geist-OFL.txt ---\n\n{}",
             OWN_LICENSE.trim(),
             NSTOOL_LICENSE.trim(),
             NXFORMAT_LICENSE.trim(),
             GEIST_LICENSE.trim(),
         );
-        let credits_state = cx.new(|cx| TextareaState::new(window, cx).default_value(credits_body));
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title("Credits & licenses")
-                .overlay(true)
-                .overlay_closable(true)
-                .close_button(false)
+        let state = cx.new(|cx| TextareaState::new(window, cx).default_value(body));
+        window.open_dialog(cx, move |d, _, _| {
+            base_dialog(d, "Credits & licenses")
                 .w(px(640.0))
-                .child(Textarea::new(&credits_state).readonly(true).h(px(360.0)))
+                .child(Textarea::new(&state).readonly(true).h(px(360.0)))
                 .footer(
                     DialogFooter::new().child(
-                        clickable_button("credits-close", false)
-                            .label("Close")
+                        btn("credits-close", "Close")
                             .primary()
-                            .on_click(|_, window, cx| {
-                                window.close_dialog(cx);
-                            }),
+                            .on_click(|_, w, cx| w.close_dialog(cx)),
                     ),
                 )
         });

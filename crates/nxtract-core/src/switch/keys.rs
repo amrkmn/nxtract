@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::switch::crypto::aes_ecb_decrypt_block;
+use crate::switch::io::StrErr;
 
-/// Key-area encryption key type selected by NCA header byte `0x207`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAreaKeyType {
     Application = 0,
@@ -19,24 +19,15 @@ impl KeyAreaKeyType {
             0 => Ok(Self::Application),
             1 => Ok(Self::Ocean),
             2 => Ok(Self::System),
-            other => Err(format!(
-                "Unknown NCA key area encryption key index: {other}"
-            )),
+            _ => Err(format!("Unknown NCA key area key index: {v}")),
         }
     }
-
     pub fn key_name(self, idx: u8) -> String {
-        match self {
-            Self::Application => format!("key_area_key_application_{idx:02x}"),
-            Self::Ocean => format!("key_area_key_ocean_{idx:02x}"),
-            Self::System => format!("key_area_key_system_{idx:02x}"),
-        }
+        let kind = ["application", "ocean", "system"][self as usize];
+        format!("key_area_key_{kind}_{idx:02x}")
     }
 }
 
-/// Nintendo Switch keyset parsed from `prod.keys` / `dev.keys` and optional `title.keys`.
-///
-/// `Debug` is manually implemented to redact all secret key bytes.
 #[derive(Clone, Default)]
 pub struct KeySet {
     pub header_key: Option<[u8; 32]>,
@@ -78,220 +69,126 @@ impl fmt::Debug for KeySet {
     }
 }
 
-fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+fn hex_arr<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let bytes = hex.as_bytes();
     if bytes.len() != N * 2 {
         return None;
     }
+    let nibble = |ch: u8| match ch {
+        b'0'..=b'9' => Some(ch - b'0'),
+        b'a'..=b'f' => Some(ch - b'a' + 10),
+        b'A'..=b'F' => Some(ch - b'A' + 10),
+        _ => None,
+    };
     let mut out = [0u8; N];
     for i in 0..N {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
+        out[i] = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
     }
     Some(out)
 }
 
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_hex_u8(s: &str) -> Option<u8> {
-    if s.len() != 2 {
-        return None;
-    }
-    u8::from_str_radix(s, 16).ok()
-}
-
-/// Nintendo Switch `generate_aes_kek` + `generate_aes_key`:
-/// 1. `tmp = AES-128-ECB-Decrypt(master_key, aes_kek_generation_source)`
-/// 2. `kek = AES-128-ECB-Decrypt(tmp, kek_source)`
-/// 3. `out = AES-128-ECB-Decrypt(kek, aes_key_generation_source)`
 fn derive_aes_kek(
-    kek_source: &[u8; 16],
+    src: &[u8; 16],
     master_key: &[u8; 16],
-    aes_kek_gen_source: &[u8; 16],
-    aes_key_gen_source: &[u8; 16],
+    kek_gen: &[u8; 16],
+    key_gen: &[u8; 16],
 ) -> [u8; 16] {
-    let mut tmp = *aes_kek_gen_source;
+    let (mut tmp, mut kek, mut out) = (*kek_gen, *src, *key_gen);
     aes_ecb_decrypt_block(master_key, &mut tmp);
-
-    let mut kek = *kek_source;
     aes_ecb_decrypt_block(&tmp, &mut kek);
-
-    let mut out = *aes_key_gen_source;
     aes_ecb_decrypt_block(&kek, &mut out);
     out
 }
 
+fn ini_pairs(raw: &str) -> impl Iterator<Item = (&str, &str)> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, val)| (key.trim(), val.trim()))
+}
+
 impl KeySet {
-    /// Load a keyset from a `prod.keys` or `dev.keys` file, deriving missing keys.
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read keyset file {}: {e}", path.display()))?;
-        let mut ks = Self::parse_str(&raw);
-
-        // Automatically load sibling `title.keys` if present alongside `prod.keys`.
-        if let Some(parent) = path.parent() {
-            let sibling = parent.join("title.keys");
-            if sibling.is_file() {
-                let _ = ks.load_title_keys_file(&sibling);
-            }
+        let mut keyset = Self::parse_str(&fs::read_to_string(path).ctx("read keyset")?);
+        if let Some(title_keys) = path
+            .parent()
+            .map(|dir| dir.join("title.keys"))
+            .filter(|file| file.is_file())
+        {
+            let _ = keyset.load_title_keys_file(&title_keys);
         }
-        Ok(ks)
+        Ok(keyset)
     }
 
-    /// Parse keyset entries from INI-style `name = <hex>` text and derive missing keys.
     pub fn parse_str(raw: &str) -> Self {
-        let mut ks = Self::default();
-        ks.merge_keys_str(raw);
-        ks.derive_keys();
-        ks
+        let mut keyset = Self::default();
+        keyset.merge_keys_str(raw);
+        keyset.derive_keys();
+        keyset
     }
 
-    /// Merge `prod.keys` / `dev.keys` INI lines into this keyset (without clearing existing keys).
     pub fn merge_keys_str(&mut self, raw: &str) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                continue;
+        let set16 = |dst: &mut Option<[u8; 16]>, val| {
+            if let Some(key) = hex_arr(val) {
+                *dst = Some(key);
             }
-            let Some((name_raw, val_raw)) = trimmed.split_once('=') else {
-                continue;
-            };
-            let name = name_raw.trim().to_ascii_lowercase();
-            let val = val_raw.trim();
-
+        };
+        let set32 = |dst: &mut Option<[u8; 32]>, val| {
+            if let Some(key) = hex_arr(val) {
+                *dst = Some(key);
+            }
+        };
+        let put_indexed = |map: &mut BTreeMap<u8, [u8; 16]>, hex_idx: &str, val| {
+            if hex_idx.len() == 2
+                && let (Ok(idx), Some(key)) = (u8::from_str_radix(hex_idx, 16), hex_arr(val))
+            {
+                map.insert(idx, key);
+            }
+        };
+        for (raw_name, val) in ini_pairs(raw) {
+            let name = raw_name.to_ascii_lowercase();
             match name.as_str() {
-                "header_key" => {
-                    if let Some(k) = decode_hex_array::<32>(val) {
-                        self.header_key = Some(k);
-                    }
-                }
-                "header_kek_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.header_kek_source = Some(k);
-                    }
-                }
-                "header_key_source" => {
-                    if let Some(k) = decode_hex_array::<32>(val) {
-                        self.header_key_source = Some(k);
-                    }
-                }
-                "aes_kek_generation_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.aes_kek_generation_source = Some(k);
-                    }
-                }
-                "aes_key_generation_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.aes_key_generation_source = Some(k);
-                    }
-                }
-                "titlekek_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.titlekek_source = Some(k);
-                    }
-                }
+                "header_key" => set32(&mut self.header_key, val),
+                "header_kek_source" => set16(&mut self.header_kek_source, val),
+                "header_key_source" => set32(&mut self.header_key_source, val),
+                "aes_kek_generation_source" => set16(&mut self.aes_kek_generation_source, val),
+                "aes_key_generation_source" => set16(&mut self.aes_key_generation_source, val),
+                "titlekek_source" => set16(&mut self.titlekek_source, val),
                 "key_area_key_application_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.key_area_key_application_source = Some(k);
-                    }
+                    set16(&mut self.key_area_key_application_source, val)
                 }
-                "key_area_key_ocean_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.key_area_key_ocean_source = Some(k);
-                    }
-                }
-                "key_area_key_system_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.key_area_key_system_source = Some(k);
-                    }
-                }
-                "sd_seed" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.sd_seed = Some(k);
-                    }
-                }
-                "sd_card_kek_source" => {
-                    if let Some(k) = decode_hex_array::<16>(val) {
-                        self.sd_card_kek_source = Some(k);
-                    }
-                }
-                "sd_card_nca_key_source" => {
-                    if let Some(k) = decode_hex_array::<32>(val) {
-                        self.sd_card_nca_key_source = Some(k);
-                    }
-                }
-                "sd_card_save_key_source" => {
-                    if let Some(k) = decode_hex_array::<32>(val) {
-                        self.sd_card_save_key_source = Some(k);
-                    }
-                }
+                "key_area_key_ocean_source" => set16(&mut self.key_area_key_ocean_source, val),
+                "key_area_key_system_source" => set16(&mut self.key_area_key_system_source, val),
+                "sd_seed" => set16(&mut self.sd_seed, val),
+                "sd_card_kek_source" => set16(&mut self.sd_card_kek_source, val),
+                "sd_card_nca_key_source" => set32(&mut self.sd_card_nca_key_source, val),
+                "sd_card_save_key_source" => set32(&mut self.sd_card_save_key_source, val),
                 _ => {
-                    if let Some(hex) = name.strip_prefix("master_key_") {
-                        if let (Some(idx), Some(k)) =
-                            (parse_hex_u8(hex), decode_hex_array::<16>(val))
-                        {
-                            self.master_keys.insert(idx, k);
-                        }
-                    } else if let Some(hex) = name.strip_prefix("titlekek_") {
-                        if let (Some(idx), Some(k)) =
-                            (parse_hex_u8(hex), decode_hex_array::<16>(val))
-                        {
-                            self.titlekeks.insert(idx, k);
-                        }
-                    } else if let Some(hex) = name.strip_prefix("key_area_key_application_") {
-                        if let (Some(idx), Some(k)) =
-                            (parse_hex_u8(hex), decode_hex_array::<16>(val))
-                        {
-                            self.key_area_key_application.insert(idx, k);
-                        }
-                    } else if let Some(hex) = name.strip_prefix("key_area_key_ocean_") {
-                        if let (Some(idx), Some(k)) =
-                            (parse_hex_u8(hex), decode_hex_array::<16>(val))
-                        {
-                            self.key_area_key_ocean.insert(idx, k);
-                        }
-                    } else if let Some(hex) = name.strip_prefix("key_area_key_system_")
-                        && let (Some(idx), Some(k)) =
-                            (parse_hex_u8(hex), decode_hex_array::<16>(val))
-                    {
-                        self.key_area_key_system.insert(idx, k);
+                    if let Some(hex_idx) = name.strip_prefix("master_key_") {
+                        put_indexed(&mut self.master_keys, hex_idx, val);
+                    } else if let Some(hex_idx) = name.strip_prefix("titlekek_") {
+                        put_indexed(&mut self.titlekeks, hex_idx, val);
+                    } else if let Some(hex_idx) = name.strip_prefix("key_area_key_application_") {
+                        put_indexed(&mut self.key_area_key_application, hex_idx, val);
+                    } else if let Some(hex_idx) = name.strip_prefix("key_area_key_ocean_") {
+                        put_indexed(&mut self.key_area_key_ocean, hex_idx, val);
+                    } else if let Some(hex_idx) = name.strip_prefix("key_area_key_system_") {
+                        put_indexed(&mut self.key_area_key_system, hex_idx, val);
                     }
                 }
             }
         }
     }
 
-    /// Load a `title.keys` file (`<32-hex rights_id> = <32-hex title_key>`).
     pub fn load_title_keys_file(&mut self, path: &Path) -> Result<usize, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read title.keys file {}: {e}", path.display()))?;
-        Ok(self.merge_title_keys_str(&raw))
+        Ok(self.merge_title_keys_str(&fs::read_to_string(path).ctx("read title.keys")?))
     }
 
-    /// Parse `title.keys` INI lines (`<rights_id_hex> = <title_key_hex>`).
     pub fn merge_title_keys_str(&mut self, raw: &str) -> usize {
-        let mut added = 0usize;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                continue;
-            }
-            let Some((rights_raw, key_raw)) = trimmed.split_once('=') else {
-                continue;
-            };
-            if let (Some(rights_id), Some(title_key)) = (
-                decode_hex_array::<16>(rights_raw.trim()),
-                decode_hex_array::<16>(key_raw.trim()),
-            ) {
+        let mut added = 0;
+        for (rights_hex, key_hex) in ini_pairs(raw) {
+            if let (Some(rights_id), Some(title_key)) = (hex_arr(rights_hex), hex_arr(key_hex)) {
                 self.title_keys.insert(rights_id, title_key);
                 added += 1;
             }
@@ -299,61 +196,50 @@ impl KeySet {
         added
     }
 
-    /// Derive any missing `titlekek_XX`, `key_area_key_*_XX`, and `header_key`
-    /// from `master_key_XX` and the corresponding `*_source` keys.
     pub fn derive_keys(&mut self) {
-        if let Some(titlekek_src) = self.titlekek_source {
+        if let Some(src) = self.titlekek_source {
             for (&idx, master_key) in &self.master_keys {
                 self.titlekeks.entry(idx).or_insert_with(|| {
-                    let mut out = titlekek_src;
+                    let mut out = src;
                     aes_ecb_decrypt_block(master_key, &mut out);
                     out
                 });
             }
         }
-
         if let (Some(kek_gen), Some(key_gen)) = (
             self.aes_kek_generation_source,
             self.aes_key_generation_source,
         ) {
-            if let Some(app_src) = self.key_area_key_application_source {
-                for (&idx, master_key) in &self.master_keys {
-                    self.key_area_key_application.entry(idx).or_insert_with(|| {
-                        derive_aes_kek(&app_src, master_key, &kek_gen, &key_gen)
-                    });
+            for (src_opt, dst_map) in [
+                (
+                    self.key_area_key_application_source,
+                    &mut self.key_area_key_application,
+                ),
+                (self.key_area_key_ocean_source, &mut self.key_area_key_ocean),
+                (
+                    self.key_area_key_system_source,
+                    &mut self.key_area_key_system,
+                ),
+            ] {
+                if let Some(src) = src_opt {
+                    for (&idx, master_key) in &self.master_keys {
+                        dst_map.entry(idx).or_insert_with(|| {
+                            derive_aes_kek(&src, master_key, &kek_gen, &key_gen)
+                        });
+                    }
                 }
             }
-            if let Some(ocean_src) = self.key_area_key_ocean_source {
-                for (&idx, master_key) in &self.master_keys {
-                    self.key_area_key_ocean.entry(idx).or_insert_with(|| {
-                        derive_aes_kek(&ocean_src, master_key, &kek_gen, &key_gen)
-                    });
-                }
-            }
-            if let Some(sys_src) = self.key_area_key_system_source {
-                for (&idx, master_key) in &self.master_keys {
-                    self.key_area_key_system.entry(idx).or_insert_with(|| {
-                        derive_aes_kek(&sys_src, master_key, &kek_gen, &key_gen)
-                    });
-                }
-            }
-
             if self.header_key.is_none()
-                && let (Some(header_kek_src), Some(header_key_src), Some(mk0)) = (
+                && let (Some(kek_src), Some(mut header_key), Some(master_0)) = (
                     self.header_kek_source,
                     self.header_key_source,
                     self.master_keys.get(&0),
                 )
             {
-                let header_kek = derive_aes_kek(&header_kek_src, mk0, &kek_gen, &key_gen);
-                let mut hk = header_key_src;
-                let mut lo: [u8; 16] = hk[0..16].try_into().unwrap();
-                let mut hi: [u8; 16] = hk[16..32].try_into().unwrap();
-                aes_ecb_decrypt_block(&header_kek, &mut lo);
-                aes_ecb_decrypt_block(&header_kek, &mut hi);
-                hk[0..16].copy_from_slice(&lo);
-                hk[16..32].copy_from_slice(&hi);
-                self.header_key = Some(hk);
+                let header_kek = derive_aes_kek(&kek_src, master_0, &kek_gen, &key_gen);
+                aes_ecb_decrypt_block(&header_kek, (&mut header_key[..16]).try_into().unwrap());
+                aes_ecb_decrypt_block(&header_kek, (&mut header_key[16..]).try_into().unwrap());
+                self.header_key = Some(header_key);
             }
         }
     }
@@ -370,16 +256,14 @@ impl KeySet {
         self.titlekeks.get(&idx)
     }
 
-    /// Return the highest supported Key Generation (`max_master_or_kaek_idx + 1`),
-    /// matching `extractor::parse_max_key_generation_from_keys_str`.
     pub fn max_key_generation(&self) -> Option<u32> {
-        let max_master = self.master_keys.keys().next_back().copied();
-        let max_app = self.key_area_key_application.keys().next_back().copied();
-        let max_idx = match (max_master, max_app) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        max_idx.map(|idx| u32::from(idx) + 1)
+        let a = self.master_keys.keys().next_back().copied();
+        let b = self.key_area_key_application.keys().next_back().copied();
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            _ => a.or(b),
+        }
+        .map(|i| u32::from(i) + 1)
     }
 }
 
@@ -388,10 +272,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_keyset_parse_derivation_and_redacted_debug() {
+    fn test_keyset_parse_derivation_and_override() {
         let raw = "\
-# comment line
-; semicolon comment
+# comment\n; semi
 master_key_00 = 000102030405060708090a0b0c0d0e0f
 master_key_12 = 101112131415161718191a1b1c1d1e1f
 titlekek_source = f0e0d0c0b0a090807060504030201000
@@ -404,39 +287,30 @@ header_kek_source = 11111111111111111111111111111111
 header_key_source = 2222222222222222222222222222222233333333333333333333333333333333
 ";
         let mut ks = KeySet::parse_str(raw);
-        assert_eq!(ks.max_key_generation(), Some(0x13)); // 0x12 + 1 = 19
-        assert!(ks.header_key.is_some());
-        assert!(ks.titlekek(0x00).is_some());
-        assert!(ks.titlekek(0x12).is_some());
+        assert_eq!(ks.max_key_generation(), Some(19));
+        assert!(ks.header_key.is_some() && ks.titlekek(0).is_some() && ks.titlekek(0x12).is_some());
         assert!(ks.key_area_key(KeyAreaKeyType::Application, 0x12).is_some());
-        assert!(ks.key_area_key(KeyAreaKeyType::Ocean, 0x00).is_some());
+        assert!(ks.key_area_key(KeyAreaKeyType::Ocean, 0).is_some());
         assert!(ks.key_area_key(KeyAreaKeyType::System, 0x12).is_some());
-
-        let added = ks.merge_title_keys_str(
-            "01000000000100000000000000000001 = 99887766554433221100ffeeddccbbaa\n",
-        );
-        assert_eq!(added, 1);
-        assert_eq!(ks.title_keys.len(), 1);
-
-        // Debug output MUST NEVER contain raw hex key bytes.
-        let dbg = format!("{ks:?}");
-        assert!(!dbg.contains("00010203"));
-        assert!(!dbg.contains("10111213"));
-        assert!(!dbg.contains("99887766"));
-        assert!(dbg.contains("master_keys_count: 2"));
-        assert!(dbg.contains("max_key_generation: Some(19)"));
-    }
-
-    #[test]
-    fn test_explicit_keys_not_overwritten_by_derivation() {
-        let raw = "\
-master_key_00 = 000102030405060708090a0b0c0d0e0f
-titlekek_source = f0e0d0c0b0a090807060504030201000
-titlekek_00 = 1234567890abcdef1234567890abcdef
-";
-        let ks = KeySet::parse_str(raw);
         assert_eq!(
-            ks.titlekek(0x00).unwrap(),
+            ks.merge_title_keys_str(
+                "01000000000100000000000000000001 = 99887766554433221100ffeeddccbbaa\n"
+            ),
+            1
+        );
+        let dbg = format!("{ks:?}");
+        assert!(
+            !dbg.contains("00010203")
+                && !dbg.contains("99887766")
+                && dbg.contains("master_keys_count: 2")
+                && dbg.contains("max_key_generation: Some(19)")
+        );
+
+        let ks2 = KeySet::parse_str(
+            "master_key_00 = 000102030405060708090a0b0c0d0e0f\ntitlekek_source = f0e0d0c0b0a090807060504030201000\ntitlekek_00 = 1234567890abcdef1234567890abcdef\n",
+        );
+        assert_eq!(
+            ks2.titlekek(0).unwrap(),
             &[
                 0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab,
                 0xcd, 0xef

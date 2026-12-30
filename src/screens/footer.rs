@@ -6,11 +6,22 @@ use nxtract_core::extractor::{
     APP_VERSION, InputBatchKind, ResumeStatus, classify_inputs, expand_user_path,
 };
 
+use crate::components::{btn_ghost, btn_primary, btn_secondary, txt, txt_semi};
 use crate::ui::{
     ICON_ARROW_RIGHT, ICON_FOLDER, NspEntryMeta, UiPalette, format_bytes, format_duration_secs,
     icon_svg, open_in_file_manager, wrappable_path,
 };
 use crate::{AppScreen, UnpackerApp};
+
+fn footer_row(gap: Pixels) -> Div {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap(gap)
+        .px(px(32.0))
+        .pt(px(14.0))
+        .pb(px(8.0))
+}
 
 impl UnpackerApp {
     pub(crate) fn render_footer(
@@ -22,61 +33,44 @@ impl UnpackerApp {
     ) -> Div {
         let top_row = match self.screen {
             AppScreen::Ready => {
-                let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
                 let count = entries.len();
                 let left_title = if count == 0 {
-                    "No files selected".to_string()
+                    "No files selected".into()
                 } else {
+                    let bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
                     format!(
                         "{count} {} · {}",
                         if count == 1 { "file" } else { "files" },
-                        format_bytes(total_bytes)
+                        format_bytes(bytes)
                     )
                 };
-                let batch_kind = classify_inputs(&self.nsp_paths);
-                let left_sub = if count == 0 {
-                    "Add package files and an output folder to start".to_string()
-                } else if batch_kind == InputBatchKind::NupOnly {
-                    "NUP archive extraction · no prod.keys required".to_string()
-                } else if batch_kind == InputBatchKind::NxOnly {
-                    "NX archive extraction · no prod.keys required".to_string()
-                } else if batch_kind == InputBatchKind::Mixed {
-                    "Cannot mix Switch packages, .nup, and .nx files. Extract them separately."
-                        .to_string()
-                } else {
-                    "Newest update merged with base · DLC saved separately".to_string()
+                let left_sub = match classify_inputs(&self.nsp_paths) {
+                    _ if count == 0 => "Add package files and an output folder to start",
+                    InputBatchKind::NupOnly => "NUP archive extraction · no prod.keys required",
+                    InputBatchKind::NxOnly => "NX archive extraction · no prod.keys required",
+                    InputBatchKind::Mixed => {
+                        "Cannot mix Switch packages, .nup, and .nx files. Extract them separately."
+                    }
+                    _ => "Newest update merged with base · DLC saved separately",
                 };
                 let can_extract = !entries.is_empty() && !self.running;
-                let output_raw = self.output_input.read(cx).value().trim().to_string();
-                let is_resumable = !output_raw.is_empty()
-                    && self.cached_resume_status(&expand_user_path(&output_raw))
+                let out_raw = self.output_input.read(cx).value().trim().to_string();
+                let resumable = !out_raw.is_empty()
+                    && self.cached_resume_status(&expand_user_path(&out_raw))
                         == ResumeStatus::Resumable;
-                let cta_label = if is_resumable { "Resume" } else { "Extract" };
+                let cta_fg = if can_extract {
+                    pal.accent_fg
+                } else {
+                    pal.text_muted
+                };
 
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_4()
-                    .px(px(32.0))
-                    .pt(px(14.0))
-                    .pb(px(8.0))
+                footer_row(px(16.0))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(pal.text)
-                                    .child(left_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_muted)
-                                    .child(left_sub),
-                            ),
+                            .child(txt_semi(14.0, pal.text, left_title))
+                            .child(txt(12.0, pal.text_muted, left_sub)),
                     )
                     .child(
                         h_flex()
@@ -87,87 +81,46 @@ impl UnpackerApp {
                             .items_center()
                             .rounded(px(10.0))
                             .bg(if can_extract { pal.accent } else { pal.step_bg })
-                            .text_color(if can_extract {
-                                pal.accent_fg
-                            } else {
-                                pal.text_muted
-                            })
+                            .text_color(cta_fg)
                             .text_size(px(14.0))
                             .font_semibold()
                             .when(can_extract, |btn| {
                                 btn.cursor_pointer()
-                                    .hover(|s| s.bg(pal.accent_hover))
+                                    .hover(|style| style.bg(pal.accent_hover))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_extraction(window, cx);
+                                        this.start_extraction(window, cx)
                                     }))
                             })
-                            .child(cta_label)
-                            .child(icon_svg(
-                                ICON_ARROW_RIGHT,
-                                15.0,
-                                if can_extract {
-                                    pal.accent_fg
-                                } else {
-                                    pal.text_muted
-                                },
-                            )),
+                            .child(if resumable { "Resume" } else { "Extract" })
+                            .child(icon_svg(ICON_ARROW_RIGHT, 15.0, cta_fg)),
                     )
             }
             AppScreen::Extracting => {
-                let stage_num = (self.current_stage + 1).min(4);
-                let left_title = format!("Stage {stage_num} of 4");
                 let left_sub = if self.stage_detail.is_empty() {
-                    "Percentage counts finished files in the current stage".to_string()
+                    "Percentage counts finished files in the current stage".into()
                 } else {
                     self.stage_detail.clone()
                 };
-
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .px(px(32.0))
-                    .pt(px(14.0))
-                    .pb(px(8.0))
+                footer_row(px(12.0))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.0))
+                            .child(txt_semi(
+                                14.0,
+                                pal.text,
+                                format!("Stage {} of 4", (self.current_stage + 1).min(4)),
+                            ))
                             .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(pal.text)
-                                    .child(left_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(16.0))
-                                    .text_color(pal.text_muted)
-                                    .child(wrappable_path(&left_sub)),
+                                txt(12.0, pal.text_muted, wrappable_path(&left_sub))
+                                    .line_height(px(16.0)),
                             ),
                     )
                     .child(
-                        div()
-                            .id("cancel-cta")
-                            .h(px(42.0))
-                            .px(px(20.0))
-                            .rounded(px(10.0))
-                            .bg(pal.btn_bg)
-                            .border_1()
-                            .border_color(pal.dashed_border)
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.0))
+                        btn_secondary("cancel-cta", 42.0, 20.0, 10.0, 14.0, pal.dashed_border, pal)
                             .font_semibold()
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.btn_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_extraction(cx);
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_extraction(cx)))
                             .child("Cancel"),
                     )
                     .child(
@@ -186,60 +139,32 @@ impl UnpackerApp {
             }
             AppScreen::Finished => {
                 let open_dir = self.last_output_dir.clone();
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .px(px(32.0))
-                    .pt(px(14.0))
-                    .pb(px(8.0))
+                footer_row(px(12.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(14.0))
-                            .font_semibold()
-                            .text_color(pal.text)
-                            .child(format!(
-                                "Finished in {}",
-                                format_duration_secs(self.elapsed_secs)
-                            )),
+                        txt_semi(
+                            14.0,
+                            pal.text,
+                            format!("Finished in {}", format_duration_secs(self.elapsed_secs)),
+                        )
+                        .flex_1()
+                        .min_w_0(),
                     )
                     .child(
-                        div()
-                            .id("new-extraction-btn")
-                            .h(px(42.0))
-                            .px(px(20.0))
-                            .rounded(px(10.0))
-                            .bg(pal.btn_bg)
-                            .border_1()
-                            .border_color(pal.dashed_border)
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.0))
-                            .font_semibold()
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.btn_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_to_ready(true, window, cx);
-                            }))
-                            .child("New extraction"),
+                        btn_secondary(
+                            "new-extraction-btn",
+                            42.0,
+                            20.0,
+                            10.0,
+                            14.0,
+                            pal.dashed_border,
+                            pal,
+                        )
+                        .font_semibold()
+                        .on_click(cx.listener(|this, _, w, cx| this.reset_to_ready(true, w, cx)))
+                        .child("New extraction"),
                     )
                     .child(
-                        h_flex()
-                            .id("open-folder-cta")
-                            .h(px(42.0))
-                            .px(px(24.0))
-                            .gap(px(8.0))
-                            .items_center()
-                            .rounded(px(10.0))
-                            .bg(pal.accent)
-                            .text_color(pal.accent_fg)
-                            .text_size(px(14.0))
-                            .font_semibold()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.accent_hover))
+                        btn_primary("open-folder-cta", 42.0, 24.0, 10.0, 14.0, pal)
                             .on_click(move |_, _, _| {
                                 if let Some(ref dir) = open_dir {
                                     open_in_file_manager(dir);
@@ -253,101 +178,51 @@ impl UnpackerApp {
                 let out_sub = self
                     .last_output_dir
                     .as_ref()
-                    .map(|p| format!("Output: {}", p.display()))
-                    .unwrap_or_default();
-                let can_resume = self
+                    .map_or(String::new(), |p| format!("Output: {}", p.display()));
+                let resumable = self
                     .last_output_dir
                     .as_ref()
-                    .map(|p| self.cached_resume_status(p) == ResumeStatus::Resumable)
-                    .unwrap_or(false);
-                let retry_label = if can_resume { "Resume" } else { "Retry" };
-
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .px(px(32.0))
-                    .pt(px(14.0))
-                    .pb(px(8.0))
+                    .is_some_and(|p| self.cached_resume_status(p) == ResumeStatus::Resumable);
+                footer_row(px(12.0))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(pal.text)
-                                    .child(format!(
-                                        "Stopped after {}",
-                                        format_duration_secs(self.elapsed_secs)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_muted)
-                                    .truncate()
-                                    .child(out_sub),
-                            ),
+                            .child(txt_semi(
+                                14.0,
+                                pal.text,
+                                format!(
+                                    "Stopped after {}",
+                                    format_duration_secs(self.elapsed_secs)
+                                ),
+                            ))
+                            .child(txt(12.0, pal.text_muted, out_sub).truncate()),
                     )
                     .child(
-                        div()
-                            .id("back-to-files-btn")
-                            .h(px(42.0))
-                            .px(px(14.0))
-                            .rounded(px(10.0))
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.0))
-                            .font_medium()
-                            .text_color(pal.text_secondary)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_to_ready(false, window, cx);
-                            }))
+                        btn_ghost("back-to-files-btn", 42.0, 14.0, 10.0, 14.0, pal)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.reset_to_ready(false, w, cx)),
+                            )
                             .child("Back to files"),
                     )
                     .child(
-                        div()
-                            .id("failed-change-tools-btn")
-                            .h(px(42.0))
-                            .px(px(18.0))
-                            .rounded(px(10.0))
-                            .bg(pal.btn_bg)
-                            .border_1()
-                            .border_color(pal.dashed_border)
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.0))
-                            .font_semibold()
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.btn_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_tools_dialog(window, cx);
-                            }))
-                            .child("Keys…"),
+                        btn_secondary(
+                            "failed-change-tools-btn",
+                            42.0,
+                            18.0,
+                            10.0,
+                            14.0,
+                            pal.dashed_border,
+                            pal,
+                        )
+                        .font_semibold()
+                        .on_click(cx.listener(|this, _, w, cx| this.open_tools_dialog(w, cx)))
+                        .child("Keys…"),
                     )
                     .child(
-                        div()
-                            .id("retry-cta")
-                            .h(px(42.0))
-                            .px(px(26.0))
-                            .rounded(px(10.0))
-                            .bg(pal.accent)
-                            .flex()
-                            .items_center()
-                            .text_size(px(14.0))
-                            .font_semibold()
-                            .text_color(pal.accent_fg)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.accent_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_extraction(window, cx);
-                            }))
-                            .child(retry_label),
+                        btn_primary("retry-cta", 42.0, 26.0, 10.0, 14.0, pal)
+                            .on_click(cx.listener(|this, _, w, cx| this.start_extraction(w, cx)))
+                            .child(if resumable { "Resume" } else { "Retry" }),
                     )
             }
         };
@@ -368,12 +243,11 @@ impl UnpackerApp {
                     .justify_between()
                     .px(px(32.0))
                     .pb(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(pal.text_muted)
-                            .child(format!("v{APP_VERSION} · Switch Package Extractor")),
-                    )
+                    .child(txt(
+                        12.0,
+                        pal.text_muted,
+                        format!("v{APP_VERSION} · Switch Package Extractor"),
+                    ))
                     .child(
                         div()
                             .id("credits-btn")
@@ -385,9 +259,7 @@ impl UnpackerApp {
                             .text_color(pal.text_secondary)
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.btn_bg).text_color(pal.text))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_credits(window, cx);
-                            }))
+                            .on_click(cx.listener(|this, _, w, cx| this.open_credits(w, cx)))
                             .child("Credits & licenses"),
                     ),
             )

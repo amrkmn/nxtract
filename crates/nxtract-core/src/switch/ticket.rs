@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::switch::crypto::aes_ecb_decrypt_block;
+use crate::switch::io::{BoolErr, cstr, hex_lower, le_u16, le_u32, le_u64};
 use crate::switch::keys::KeySet;
 
-/// ES signature types supported by Nintendo Switch v2 tickets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketSigType {
     Rsa4096Sha1 = 0x01_0000,
@@ -24,13 +24,10 @@ impl TicketSigType {
             0x01_0003 => Ok(Self::Rsa4096Sha256),
             0x01_0004 => Ok(Self::Rsa2048Sha256),
             0x01_0005 => Ok(Self::EcdsaSha256),
-            other => Err(format!(
-                "Unsupported ES ticket signature type: 0x{other:08X}"
-            )),
+            _ => Err(format!("Unsupported ES ticket sig type: 0x{v:08X}")),
         }
     }
 
-    /// Byte offset where `ticket_data` begins (after signature type, signature, and padding).
     pub fn data_offset(self) -> usize {
         match self {
             Self::Rsa4096Sha1 | Self::Rsa4096Sha256 => 0x240,
@@ -51,14 +48,11 @@ impl TitleKeyType {
         match v {
             0 => Ok(Self::Common),
             1 => Ok(Self::Personalized),
-            other => Err(format!("Unsupported ticket title_key_type: {other}")),
+            _ => Err(format!("Unsupported title_key_type: {v}")),
         }
     }
 }
 
-/// Parsed Nintendo Switch ES v2 ticket (`.tik`).
-///
-/// `Debug` is manually implemented to redact `title_key_block`.
 #[derive(Clone)]
 pub struct Ticket {
     pub sig_type: TicketSigType,
@@ -85,72 +79,32 @@ impl fmt::Debug for Ticket {
             .field("format_version", &self.format_version)
             .field("title_key_type", &self.title_key_type)
             .field("master_key_revision", &self.master_key_revision)
-            .field("rights_id", &hex_lower(&self.rights_id))
+            .field("rights_id", &self.rights_id_hex())
             .finish()
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-}
-
 impl Ticket {
-    /// Parse an ES v2 ticket from raw bytes.
     pub fn parse(data: &[u8]) -> Result<Self, String> {
-        if data.len() < 4 {
-            return Err(format!("Truncated ticket ({} bytes)", data.len()));
-        }
-        let sig_type = TicketSigType::from_u32(u32::from_le_bytes(data[0..4].try_into().unwrap()))?;
+        (data.len() >= 4).or_err("Truncated ticket")?;
+        let sig_type = TicketSigType::from_u32(le_u32(data, 0))?;
         let base = sig_type.data_offset();
-        let min_len = base + 0x174;
-        if data.len() < min_len {
-            return Err(format!(
-                "Truncated ticket: need at least 0x{min_len:X} bytes for {:?}, got 0x{:X}",
-                sig_type,
-                data.len()
-            ));
-        }
-
-        let td = &data[base..];
-        let issuer_raw = &td[0x00..0x40];
-        let issuer_end = issuer_raw.iter().position(|&b| b == 0).unwrap_or(0x40);
-        let issuer = String::from_utf8_lossy(&issuer_raw[..issuer_end]).into_owned();
-
-        let mut title_key_block = [0u8; 0x100];
-        title_key_block.copy_from_slice(&td[0x40..0x140]);
-
-        let format_version = td[0x140];
-        let title_key_type = TitleKeyType::from_u8(td[0x141])?;
-        let ticket_version = u16::from_le_bytes(td[0x142..0x144].try_into().unwrap());
-        let license_type = td[0x144];
-        let master_key_revision = td[0x145];
-        let property_mask = u16::from_le_bytes(td[0x146..0x148].try_into().unwrap());
-        let ticket_id = u64::from_le_bytes(td[0x150..0x158].try_into().unwrap());
-        let device_id = u64::from_le_bytes(td[0x158..0x160].try_into().unwrap());
-        let mut rights_id = [0u8; 16];
-        rights_id.copy_from_slice(&td[0x160..0x170]);
-        let account_id = u32::from_le_bytes(td[0x170..0x174].try_into().unwrap());
-
+        (data.len() >= base + 0x174).or_err("Truncated ticket body")?;
+        let body = &data[base..];
         Ok(Self {
             sig_type,
-            issuer,
-            title_key_block,
-            format_version,
-            title_key_type,
-            ticket_version,
-            license_type,
-            master_key_revision,
-            property_mask,
-            ticket_id,
-            device_id,
-            rights_id,
-            account_id,
+            issuer: cstr(&body[..0x40]),
+            title_key_block: body[0x40..0x140].try_into().unwrap(),
+            format_version: body[0x140],
+            title_key_type: TitleKeyType::from_u8(body[0x141])?,
+            ticket_version: le_u16(body, 0x142),
+            license_type: body[0x144],
+            master_key_revision: body[0x145],
+            property_mask: le_u16(body, 0x146),
+            ticket_id: le_u64(body, 0x150),
+            device_id: le_u64(body, 0x158),
+            rights_id: body[0x160..0x170].try_into().unwrap(),
+            account_id: le_u32(body, 0x170),
         })
     }
 
@@ -158,60 +112,40 @@ impl Ticket {
         hex_lower(&self.rights_id)
     }
 
-    /// Decrypt the 16-byte title key for a common ticket using `titlekek_{rev:02x}`.
     pub fn decrypt_title_key(&self, keys: &KeySet) -> Result<[u8; 16], String> {
-        match self.title_key_type {
-            TitleKeyType::Personalized => Err(format!(
-                "Ticket for rights_id {} is personalized (console-specific RSA-OAEP). \
-                 Personalized ticket decryption is not enabled in this build; provide a decrypted \
-                 entry in title.keys or use a common ticket.",
+        if self.title_key_type == TitleKeyType::Personalized {
+            return Err(format!(
+                "Ticket {} is personalized (provide title.keys or common ticket).",
                 self.rights_id_hex()
-            )),
-            TitleKeyType::Common => {
-                let key_idx = self.master_key_revision.saturating_sub(1);
-                let titlekek = keys.titlekek(key_idx).ok_or_else(|| {
-                    let keygen = u32::from(key_idx) + 1;
-                    format!(
-                        "Missing titlekek_{key_idx:02x} (Key Generation {keygen} / master_key_{key_idx:02x}) \
-                         to decrypt ticket for rights_id {}. Update your prod.keys.",
-                        self.rights_id_hex()
-                    )
-                })?;
-                let mut block: [u8; 16] = self.title_key_block[0..16].try_into().unwrap();
-                aes_ecb_decrypt_block(titlekek, &mut block);
-                Ok(block)
-            }
+            ));
         }
+        let idx = self.master_key_revision.saturating_sub(1);
+        let kek = keys.titlekek(idx).ok_or_else(|| {
+            format!(
+                "Missing titlekek_{idx:02x} (Key Generation {}) for {}. Update prod.keys.",
+                u32::from(idx) + 1,
+                self.rights_id_hex()
+            )
+        })?;
+        let mut blk: [u8; 16] = self.title_key_block[..16].try_into().unwrap();
+        aes_ecb_decrypt_block(kek, &mut blk);
+        Ok(blk)
     }
 
-    /// Decrypt a personalized ticket's `title_key_block` using RSA-OAEP-SHA256 with a
-    /// console-specific `eticket_rsa_keypair` private key (requires the optional
-    /// `personalized-tickets` Cargo feature).
     #[cfg(feature = "personalized-tickets")]
     pub fn decrypt_personalized_title_key(
         &self,
-        private_key: &rsa::RsaPrivateKey,
+        pk: &rsa::RsaPrivateKey,
     ) -> Result<[u8; 16], String> {
-        if self.title_key_type != TitleKeyType::Personalized {
-            return Err("Ticket is not personalized; use decrypt_title_key instead.".to_string());
-        }
-        let padding = rsa::Oaep::new::<sha2::Sha256>();
-        let decrypted = private_key
-            .decrypt(padding, &self.title_key_block)
-            .map_err(|e| format!("RSA-OAEP personalized ticket decryption failed: {e}"))?;
-        if decrypted.len() < 16 {
-            return Err(format!(
-                "Decrypted personalized title key too short ({} bytes)",
-                decrypted.len()
-            ));
-        }
-        Ok(decrypted[0..16].try_into().unwrap())
+        (self.title_key_type == TitleKeyType::Personalized).or_err("Ticket is not personalized")?;
+        let dec = pk
+            .decrypt(rsa::Oaep::new::<sha2::Sha256>(), &self.title_key_block)
+            .map_err(|e| format!("RSA-OAEP: {e}"))?;
+        (dec.len() >= 16).or_err("Decrypted personalized title key too short")?;
+        Ok(dec[..16].try_into().unwrap())
     }
 }
 
-/// Decrypted title-key lookup table merging container `.tik` files and `title.keys` fallback.
-///
-/// `Debug` redacts all key material.
 #[derive(Clone, Default)]
 pub struct TitleKeyStore {
     keys: HashMap<[u8; 16], [u8; 16]>,
@@ -229,34 +163,26 @@ impl TitleKeyStore {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Seed the store with any decrypted title keys already loaded in `KeySet::title_keys`.
     pub fn from_keyset(keys: &KeySet) -> Self {
         Self {
             keys: keys.title_keys.clone(),
         }
     }
-
     pub fn insert_decrypted(&mut self, rights_id: [u8; 16], title_key: [u8; 16]) {
         self.keys.insert(rights_id, title_key);
     }
-
-    /// Parse and decrypt a `.tik` blob and insert its decrypted title key.
     pub fn add_ticket_bytes(&mut self, data: &[u8], keys: &KeySet) -> Result<Ticket, String> {
-        let ticket = Ticket::parse(data)?;
-        let decrypted = ticket.decrypt_title_key(keys)?;
-        self.keys.insert(ticket.rights_id, decrypted);
-        Ok(ticket)
+        let tik = Ticket::parse(data)?;
+        self.keys
+            .insert(tik.rights_id, tik.decrypt_title_key(keys)?);
+        Ok(tik)
     }
-
     pub fn get(&self, rights_id: &[u8; 16]) -> Option<&[u8; 16]> {
         self.keys.get(rights_id)
     }
-
     pub fn len(&self) -> usize {
         self.keys.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
@@ -264,78 +190,58 @@ impl TitleKeyStore {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::switch::crypto::aes_ecb_encrypt_block;
 
-    use super::*;
-
-    fn build_synthetic_ticket(
-        sig_type: u32,
-        title_key_type: u8,
-        master_key_rev: u8,
-        rights_id: [u8; 16],
-        encrypted_title_key: [u8; 16],
-    ) -> Vec<u8> {
-        let parsed_sig = TicketSigType::from_u32(sig_type).unwrap();
-        let base = parsed_sig.data_offset();
-        let mut buf = vec![0u8; base + 0x180];
-        buf[0..4].copy_from_slice(&sig_type.to_le_bytes());
-        buf[base..base + 9].copy_from_slice(b"Root-CA00");
-        buf[base + 0x40..base + 0x50].copy_from_slice(&encrypted_title_key);
-        buf[base + 0x140] = 2; // format_version
-        buf[base + 0x141] = title_key_type;
-        buf[base + 0x145] = master_key_rev;
-        buf[base + 0x160..base + 0x170].copy_from_slice(&rights_id);
-        buf
+    fn mk_tik(sig: u32, tk_type: u8, rev: u8, rid: [u8; 16], etk: [u8; 16]) -> Vec<u8> {
+        let base = TicketSigType::from_u32(sig).unwrap().data_offset();
+        let mut b = vec![0u8; base + 0x180];
+        b[..4].copy_from_slice(&sig.to_le_bytes());
+        b[base..base + 9].copy_from_slice(b"Root-CA00");
+        b[base + 0x40..base + 0x50].copy_from_slice(&etk);
+        b[base + 0x140] = 2;
+        b[base + 0x141] = tk_type;
+        b[base + 0x145] = rev;
+        b[base + 0x160..base + 0x170].copy_from_slice(&rid);
+        b
     }
 
     #[test]
-    fn test_all_six_signature_types_and_common_decrypt() {
-        let titlekek = [0x42u8; 16];
-        let plain_tk = [
-            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 9, 10, 11, 12, 13, 14, 15, 16,
-        ];
-        let mut enc_tk = plain_tk;
-        aes_ecb_encrypt_block(&titlekek, &mut enc_tk);
-
+    fn test_tickets_and_errors() {
+        let (kek, ptk, rid) = (
+            [0x42u8; 16],
+            [
+                0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            ],
+            [0xAAu8; 16],
+        );
+        let mut etk = ptk;
+        aes_ecb_encrypt_block(&kek, &mut etk);
         let mut ks = KeySet::default();
-        // master_key_revision 0x13 (KeyGen 19) maps to 0-based titlekek_12.
-        ks.titlekeks.insert(0x12, titlekek);
-
-        let rights_id = [0xAAu8; 16];
-        for sig_type in [
-            0x01_0000u32,
-            0x01_0001,
-            0x01_0002,
-            0x01_0003,
-            0x01_0004,
-            0x01_0005,
-        ] {
-            let raw = build_synthetic_ticket(sig_type, 0, 0x13, rights_id, enc_tk);
-            let mut store = TitleKeyStore::new();
-            let tik = store.add_ticket_bytes(&raw, &ks).unwrap();
-            assert_eq!(tik.issuer, "Root-CA00");
-            assert_eq!(tik.master_key_revision, 0x13);
-            assert_eq!(store.get(&rights_id), Some(&plain_tk));
-
-            // Debug must redact title_key_block
-            let dbg = format!("{tik:?}");
-            assert!(dbg.contains("<redacted>"));
-            assert!(!dbg.contains("11223344"));
+        ks.titlekeks.insert(0x12, kek);
+        for sig in 0x01_0000..=0x01_0005 {
+            let mut st = TitleKeyStore::new();
+            let t = st
+                .add_ticket_bytes(&mk_tik(sig, 0, 0x13, rid, etk), &ks)
+                .unwrap();
+            assert_eq!(
+                (t.issuer.as_str(), t.master_key_revision, st.get(&rid)),
+                ("Root-CA00", 0x13, Some(&ptk))
+            );
+            let dbg = format!("{t:?}");
+            assert!(dbg.contains("<redacted>") && !dbg.contains("11223344"));
         }
-    }
-
-    #[test]
-    fn test_personalized_ticket_and_missing_titlekek_errors() {
-        let rights_id = [0xBBu8; 16];
-        let pers = build_synthetic_ticket(0x01_0004, 1, 0x00, rights_id, [0u8; 16]);
-        let tik = Ticket::parse(&pers).unwrap();
-        let err = tik.decrypt_title_key(&KeySet::default()).unwrap_err();
-        assert!(err.contains("personalized"), "got: {err}");
-
-        let common = build_synthetic_ticket(0x01_0004, 0, 0x16, rights_id, [0u8; 16]);
-        let tik2 = Ticket::parse(&common).unwrap();
-        let err2 = tik2.decrypt_title_key(&KeySet::default()).unwrap_err();
-        assert!(err2.contains("titlekek_15"), "got: {err2}");
-        assert!(err2.contains("Key Generation 22"), "got: {err2}");
+        assert!(
+            Ticket::parse(&mk_tik(0x01_0004, 1, 0, [0xBB; 16], [0; 16]))
+                .unwrap()
+                .decrypt_title_key(&KeySet::default())
+                .unwrap_err()
+                .contains("personalized")
+        );
+        let e2 = Ticket::parse(&mk_tik(0x01_0004, 0, 0x16, [0xBB; 16], [0; 16]))
+            .unwrap()
+            .decrypt_title_key(&KeySet::default())
+            .unwrap_err();
+        assert!(e2.contains("titlekek_15") && e2.contains("Key Generation 22"));
     }
 }
