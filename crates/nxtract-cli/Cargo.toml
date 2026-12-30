@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-indicatif = "0.17"
+indicatif = "0.18"
 nxtract-core = { path = "../nxtract-core" }
 
 [dev-dependencies]

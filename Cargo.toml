@@ -18,8 +18,8 @@ repository.workspace = true
 default-run = "nxtract"
 
 [dependencies]
-dirs = "6"
-gpui-kit = "1.0"
+dirs = "7"
+gpui-kit = "1.2"
 nxtract-core = { path = "crates/nxtract-core" }
 serde_json = "1"
 

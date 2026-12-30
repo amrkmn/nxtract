@@ -135,11 +135,11 @@ impl Ticket {
     #[cfg(feature = "personalized-tickets")]
     pub fn decrypt_personalized_title_key(
         &self,
-        pk: &rsa::RsaPrivateKey,
+        pk: &rsa::PrivateKey,
     ) -> Result<[u8; 16], String> {
         (self.title_key_type == TitleKeyType::Personalized).or_err("Ticket is not personalized")?;
         let dec = pk
-            .decrypt(rsa::Oaep::new::<sha2::Sha256>(), &self.title_key_block)
+            .decrypt(rsa::Oaep::<sha2::Sha256>::new(), &self.title_key_block)
             .map_err(|e| format!("RSA-OAEP: {e}"))?;
         (dec.len() >= 16).or_err("Decrypted personalized title key too short")?;
         Ok(dec[..16].try_into().unwrap())

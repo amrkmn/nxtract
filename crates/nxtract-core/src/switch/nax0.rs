@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::switch::crypto::{aes_ecb_decrypt_block, decrypt_xts_switch};
@@ -30,7 +30,7 @@ impl fmt::Debug for Nax0Header {
 }
 
 fn hmac256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC key");
     mac.update(msg);
     mac.finalize().into_bytes().into()
 }
