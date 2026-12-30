@@ -70,6 +70,7 @@ enum CliCommand {
         dir_a: PathBuf,
         dir_b: PathBuf,
         ignore_meta: bool,
+        quiet: bool,
     },
     Completions {
         shell: Option<Shell>,
@@ -112,6 +113,7 @@ COMMANDS:
         Compare two extracted directory trees (relative paths, sizes, SHA-256).
         Options:
             --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
+            -q, --quiet           Suppress progress updates (still prints errors)
 
     completions <SHELL>
         Print shell completion script to stdout (bash, zsh, fish, powershell).
@@ -258,9 +260,11 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
 fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
     let mut positional = Vec::new();
     let mut ignore_meta = false;
+    let mut quiet = false;
     for a in args {
         match a.as_str() {
             "--ignore-meta" => ignore_meta = true,
+            "-q" | "--quiet" => quiet = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => return Err(format!("Unknown option for verify: {s}")),
             path => positional.push(expand_user_path(path)),
@@ -275,6 +279,7 @@ fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
         dir_a,
         dir_b,
         ignore_meta,
+        quiet,
     })
 }
 
@@ -1244,7 +1249,7 @@ fn collect_tree(root: &Path, ignore_meta: bool) -> Result<BTreeMap<PathBuf, u64>
     Ok(out)
 }
 
-fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
+fn sha256_file(path: &Path, mut on_bytes: impl FnMut(u64)) -> Result<[u8; 32], String> {
     let mut file =
         File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -1257,33 +1262,89 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
             break;
         }
         hasher.update(&buf[..n]);
+        on_bytes(n as u64);
     }
     Ok(hasher.finalize().into())
 }
 
-fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool) -> Result<(), String> {
+fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool, quiet: bool) -> Result<(), String> {
+    let started = Instant::now();
     let tree_a = collect_tree(dir_a, ignore_meta)?;
     let tree_b = collect_tree(dir_b, ignore_meta)?;
 
+    let mut total_hash_bytes = 0u64;
+    let mut total_to_hash = 0usize;
+    for (rel, &size_a) in &tree_a {
+        if tree_b.get(rel).copied() == Some(size_a) {
+            total_to_hash += 1;
+            total_hash_bytes = total_hash_bytes.saturating_add(size_a.saturating_mul(2));
+        }
+    }
+
+    let bar = if !quiet && io::stderr().is_terminal() && total_to_hash > 0 {
+        let pb = ProgressBar::new(total_hash_bytes.max(1));
+        pb.set_style(
+            ProgressStyle::with_template(
+                "[{elapsed_precise}] [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({percent}%) {msg}",
+            )
+            .unwrap()
+            .progress_chars("=> "),
+        );
+        pb.enable_steady_tick(Duration::from_millis(100));
+        Some(pb)
+    } else {
+        None
+    };
+
+    let print_err = |msg: String| {
+        if let Some(ref pb) = bar {
+            pb.println(msg);
+        } else {
+            eprintln!("{msg}");
+        }
+    };
+
     let mut mismatches = 0usize;
     let mut matched_files = 0usize;
+    let mut hashed_files = 0usize;
     let mut total_bytes = 0u64;
 
     for (rel, &size_a) in &tree_a {
         match tree_b.get(rel) {
             None => {
-                eprintln!("MISSING in B: {}", rel.display());
+                print_err(format!("MISSING in B: {}", rel.display()));
                 mismatches += 1;
             }
             Some(&size_b) if size_a != size_b => {
-                eprintln!("SIZE MISMATCH: {} (A={size_a}, B={size_b})", rel.display());
+                print_err(format!(
+                    "SIZE MISMATCH: {} (A={size_a}, B={size_b})",
+                    rel.display()
+                ));
                 mismatches += 1;
             }
             Some(_) => {
-                let hash_a = sha256_file(&dir_a.join(rel))?;
-                let hash_b = sha256_file(&dir_b.join(rel))?;
+                hashed_files += 1;
+                if let Some(ref pb) = bar {
+                    let name = rel
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| rel.display().to_string());
+                    pb.set_message(format!(
+                        "Verifying ({hashed_files}/{total_to_hash}) — {name}"
+                    ));
+                }
+                let hash_a = sha256_file(&dir_a.join(rel), |n| {
+                    if let Some(ref pb) = bar {
+                        pb.inc(n);
+                    }
+                })?;
+                let hash_b = sha256_file(&dir_b.join(rel), |n| {
+                    if let Some(ref pb) = bar {
+                        pb.inc(n);
+                    }
+                })?;
                 if hash_a != hash_b {
-                    eprintln!("HASH MISMATCH: {}", rel.display());
+                    print_err(format!("HASH MISMATCH: {}", rel.display()));
                     mismatches += 1;
                 } else {
                     matched_files += 1;
@@ -1295,9 +1356,13 @@ fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool) -> Result<(), Strin
 
     for rel in tree_b.keys() {
         if !tree_a.contains_key(rel) {
-            eprintln!("MISSING in A: {}", rel.display());
+            print_err(format!("MISSING in A: {}", rel.display()));
             mismatches += 1;
         }
+    }
+
+    if let Some(pb) = bar {
+        pb.finish_and_clear();
     }
 
     if mismatches > 0 {
@@ -1306,8 +1371,9 @@ fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool) -> Result<(), Strin
         ));
     }
     println!(
-        "OK: {matched_files} file(s) matched ({}).",
-        format_bytes(total_bytes)
+        "OK: {matched_files} file(s) matched ({}) in {:.2}s.",
+        format_bytes(total_bytes),
+        started.elapsed().as_secs_f64()
     );
     Ok(())
 }
@@ -1344,7 +1410,8 @@ fn execute(args: &[String]) -> Result<(), String> {
             dir_a,
             dir_b,
             ignore_meta,
-        } => cmd_verify(&dir_a, &dir_b, ignore_meta),
+            quiet,
+        } => cmd_verify(&dir_a, &dir_b, ignore_meta, quiet),
         CliCommand::Completions { shell: Some(shell) } => {
             print!("{}", shell.script());
             Ok(())
@@ -1435,6 +1502,7 @@ mod tests {
                 dir_a: PathBuf::from("a"),
                 dir_b: PathBuf::from("b"),
                 ignore_meta: true,
+                quiet: false,
             }
         );
         assert_eq!(
@@ -1476,11 +1544,11 @@ mod tests {
         fs::write(b.join("romfs/data.bin"), b"hello").unwrap();
         fs::write(a.join("extraction.json"), b"[]").unwrap();
 
-        assert!(cmd_verify(&a, &b, true).is_ok());
-        assert!(cmd_verify(&a, &b, false).is_err());
+        assert!(cmd_verify(&a, &b, true, true).is_ok());
+        assert!(cmd_verify(&a, &b, false, true).is_err());
 
         fs::write(b.join("romfs/data.bin"), b"world").unwrap();
-        let err = cmd_verify(&a, &b, true).unwrap_err();
+        let err = cmd_verify(&a, &b, true, true).unwrap_err();
         assert!(err.contains("1 mismatch"), "got: {err}");
     }
 

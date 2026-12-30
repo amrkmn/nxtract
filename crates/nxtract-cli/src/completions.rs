@@ -115,7 +115,7 @@ _nxtract_cli_completions() {
             ;;
         verify)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--ignore-meta -h --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--ignore-meta -q --quiet -h --help" -- "${cur}") )
             else
                 _nxtract_cli_complete_paths -d "${cur}"
             fi
@@ -195,6 +195,7 @@ _nxtract-cli() {
                 verify)
                     _arguments -s -S \
                         '--ignore-meta[Skip .nxtract-state.json, extraction.json, and _nsp_work_*]' \
+                        '(-q --quiet)'{-q,--quiet}'[Suppress progress updates]' \
                         '(-h --help)'{-h,--help}'[Print help message]' \
                         '1:first directory:_files -/' \
                         '2:second directory:_files -/'
@@ -255,6 +256,7 @@ complete -c nxtract-cli -n "__fish_seen_subcommand_from status" -s h -l help -d 
 # verify
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -f -a "(__fish_complete_directories)"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -l ignore-meta -d "Skip .nxtract-state.json, extraction.json, and _nsp_work_*"
+complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -s q -l quiet -d "Suppress progress updates"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -s h -l help -d "Print help message"
 
 # completions
@@ -376,6 +378,8 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
             if ($wordToComplete -like '-*') {
                 $opts = @(
                     @('--ignore-meta', 'Skip .nxtract-state.json, extraction.json, and _nsp_work_*'),
+                    @('-q', 'Suppress progress updates'),
+                    @('--quiet', 'Suppress progress updates'),
                     @('-h', 'Print help message'),
                     @('--help', 'Print help message')
                 )
