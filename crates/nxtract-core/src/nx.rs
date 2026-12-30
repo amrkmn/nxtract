@@ -489,86 +489,33 @@ fn check_count(logical_size: u32) -> u32 {
 }
 
 #[derive(Debug)]
-enum SlotStatus {
-    Invalid(String),
-    Fatal(String),
-    Valid(Box<NxHeader>),
+enum HeaderValidationError {
+    Unsupported(String),
+    Recoverable(String),
 }
 
-fn parse_header_page(page: &[u8], file_size: u64, slot_name: &str) -> SlotStatus {
+fn parse_header_page(page: &[u8], slot_name: &str) -> Result<NxHeader, String> {
     if page.len() != HEADER_PAGE_SIZE {
-        return SlotStatus::Invalid(format!("{slot_name}: short header page"));
+        return Err(format!("{slot_name}: short header page"));
     }
     let h = &page[..HEADER_SIZE];
     if &h[0..4] != HEADER_MAGIC {
-        return SlotStatus::Invalid(format!("{slot_name}: invalid magic"));
+        return Err(format!("{slot_name}: invalid magic"));
     }
-    let stored_crc = match u32_at(h, 252) {
-        Ok(v) => v,
-        Err(e) => return SlotStatus::Invalid(format!("{slot_name}: {e}")),
-    };
+    let stored_crc = u32_at(h, 252).map_err(|e| format!("{slot_name}: {e}"))?;
     if crc32c(&h[0..252]) != stored_crc {
-        return SlotStatus::Invalid(format!("{slot_name}: header CRC-32C mismatch"));
+        return Err(format!("{slot_name}: header CRC-32C mismatch"));
     }
     if !all_zero(&page[HEADER_SIZE..]) {
-        return SlotStatus::Fatal(format!("{slot_name}: non-zero header page padding"));
-    }
-    let major = match u16_at(h, 4) {
-        Ok(v) => v,
-        Err(e) => return SlotStatus::Fatal(format!("{slot_name}: {e}")),
-    };
-    let minor = match u16_at(h, 6) {
-        Ok(v) => v,
-        Err(e) => return SlotStatus::Fatal(format!("{slot_name}: {e}")),
-    };
-    if major != 0 || (minor != 2 && minor != 3) {
-        return SlotStatus::Fatal(format!(
-            "{slot_name}: unsupported NX format version ({major},{minor})"
-        ));
-    }
-    let header_size = u32_at(h, 8).unwrap_or(0);
-    if header_size != HEADER_SIZE as u32 {
-        return SlotStatus::Fatal(format!(
-            "{slot_name}: unsupported header size {header_size}"
-        ));
-    }
-    let required_features = u16_at(h, 12).unwrap_or(0);
-    if required_features != REQUIRED_FEATURES_PROFILE {
-        return SlotStatus::Fatal(format!(
-            "{slot_name}: unsupported required features bitmask 0x{required_features:04x}"
-        ));
-    }
-    let optional_features = u16_at(h, 14).unwrap_or(0);
-    if optional_features != 0 {
-        return SlotStatus::Fatal(format!(
-            "{slot_name}: unsupported optional features bitmask 0x{optional_features:04x}"
-        ));
-    }
-    let archive_size = u64_at(h, 16).unwrap_or(0);
-    if archive_size > MAX_ARCHIVE_SIZE {
-        return SlotStatus::Fatal(format!("{slot_name}: archive_size exceeds maximum"));
-    }
-    if archive_size > file_size {
-        return SlotStatus::Fatal(format!(
-            "{slot_name}: truncated archive (declared {archive_size} bytes, file is {file_size} bytes)"
-        ));
-    }
-    let check_size = u32_at(h, 224).unwrap_or(0);
-    if check_size != CHECK_SIZE_BYTES {
-        return SlotStatus::Fatal(format!(
-            "{slot_name}: unsupported integrity check_size {check_size}"
-        ));
-    }
-    if !all_zero(&h[228..252]) {
-        return SlotStatus::Fatal(format!("{slot_name}: non-zero reserved header bytes"));
+        return Err(format!("{slot_name}: non-zero header page padding"));
     }
 
     let mut raw = [0u8; HEADER_SIZE];
     raw.copy_from_slice(h);
-    SlotStatus::Valid(Box::new(NxHeader {
-        major,
-        minor,
-        archive_size,
+    Ok(NxHeader {
+        major: u16_at(h, 4).unwrap_or(0),
+        minor: u16_at(h, 6).unwrap_or(0),
+        archive_size: u64_at(h, 16).unwrap_or(0),
         catalog_offset: u64_at(h, 24).unwrap_or(0),
         catalog_size: u64_at(h, 32).unwrap_or(0),
         media_offset: u64_at(h, 40).unwrap_or(0),
@@ -586,7 +533,61 @@ fn parse_header_page(page: &[u8], file_size: u64, slot_name: &str) -> SlotStatus
         index_sha256: sha256_at(h, 184).unwrap_or([0; 32]),
         generation: u64_at(h, 216).unwrap_or(0),
         raw,
-    }))
+    })
+}
+
+fn validate_selected_header(
+    header: &NxHeader,
+    file_size: u64,
+) -> Result<(), HeaderValidationError> {
+    let h = &header.raw;
+    if header.major != 0 || (header.minor != 2 && header.minor != 3) {
+        return Err(HeaderValidationError::Unsupported(format!(
+            "unsupported NX format version ({},{})",
+            header.major, header.minor
+        )));
+    }
+    let header_size = u32_at(h, 8).unwrap_or(0);
+    if header_size != HEADER_SIZE as u32 {
+        return Err(HeaderValidationError::Unsupported(format!(
+            "unsupported header size {header_size}"
+        )));
+    }
+    let required_features = u16_at(h, 12).unwrap_or(0);
+    if required_features != REQUIRED_FEATURES_PROFILE {
+        return Err(HeaderValidationError::Unsupported(format!(
+            "unsupported required features bitmask 0x{required_features:04x}"
+        )));
+    }
+    let optional_features = u16_at(h, 14).unwrap_or(0);
+    if optional_features != 0 {
+        return Err(HeaderValidationError::Unsupported(format!(
+            "unsupported optional features bitmask 0x{optional_features:04x}"
+        )));
+    }
+    if header.archive_size > MAX_ARCHIVE_SIZE {
+        return Err(HeaderValidationError::Recoverable(
+            "archive_size exceeds maximum".to_string(),
+        ));
+    }
+    if header.archive_size > file_size {
+        return Err(HeaderValidationError::Recoverable(format!(
+            "truncated archive (declared {} bytes, file is {file_size} bytes)",
+            header.archive_size
+        )));
+    }
+    let check_size = u32_at(h, 224).unwrap_or(0);
+    if check_size != CHECK_SIZE_BYTES {
+        return Err(HeaderValidationError::Recoverable(format!(
+            "unsupported integrity check_size {check_size}"
+        )));
+    }
+    if !all_zero(&h[228..252]) {
+        return Err(HeaderValidationError::Recoverable(
+            "non-zero reserved header bytes".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_string_ref(
@@ -973,22 +974,21 @@ impl NxArchive {
         let res_b = read_exact_at(&mut file, HEADER_PAGE_SIZE as u64, &mut page_b);
 
         let slot_a = match res_a {
-            Ok(()) => parse_header_page(&page_a, file_size, "slot A"),
-            Err(e) => SlotStatus::Invalid(format!("slot A: {e}")),
+            Ok(()) => parse_header_page(&page_a, "slot A"),
+            Err(e) => Err(format!("slot A: {e}")),
         };
         let slot_b = match res_b {
-            Ok(()) => parse_header_page(&page_b, file_size, "slot B"),
-            Err(e) => SlotStatus::Invalid(format!("slot B: {e}")),
+            Ok(()) => parse_header_page(&page_b, "slot B"),
+            Err(e) => Err(format!("slot B: {e}")),
         };
 
         let candidates: Vec<NxHeader> = match (slot_a, slot_b) {
-            (SlotStatus::Fatal(e), _) | (_, SlotStatus::Fatal(e)) => return Err(e),
-            (SlotStatus::Invalid(ea), SlotStatus::Invalid(eb)) => {
+            (Err(ea), Err(eb)) => {
                 return Err(format!("No valid NX header slot ({ea}; {eb})"));
             }
-            (SlotStatus::Valid(a), SlotStatus::Invalid(_)) => vec![*a],
-            (SlotStatus::Invalid(_), SlotStatus::Valid(b)) => vec![*b],
-            (SlotStatus::Valid(a), SlotStatus::Valid(b)) => {
+            (Ok(a), Err(_)) => vec![a],
+            (Err(_), Ok(b)) => vec![b],
+            (Ok(a), Ok(b)) => {
                 if a.generation == b.generation {
                     if a.raw != b.raw {
                         return Err(format!(
@@ -996,23 +996,38 @@ impl NxArchive {
                             a.generation
                         ));
                     }
-                    vec![*a]
+                    vec![a]
                 } else if a.generation > b.generation {
-                    vec![*a, *b]
+                    vec![a, b]
                 } else {
-                    vec![*b, *a]
+                    vec![b, a]
                 }
             }
         };
 
-        let mut last_err = String::new();
+        let mut first_err: Option<String> = None;
         for header in candidates {
+            if let Err(err) = validate_selected_header(&header, file_size) {
+                match err {
+                    HeaderValidationError::Unsupported(e) => return Err(e),
+                    HeaderValidationError::Recoverable(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        continue;
+                    }
+                }
+            }
             match Self::mount_with_header(path, &mut file, file_size, header) {
                 Ok(archive) => return Ok(archive),
-                Err(e) => last_err = e,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
-        Err(last_err)
+        Err(first_err.unwrap_or_else(|| "No valid NX header slot".to_string()))
     }
 
     fn mount_with_header(
@@ -1238,7 +1253,7 @@ impl NxArchive {
         // Validate snapshot trees, source resources, extra files, and canonical identities.
         validate_trees_and_identities(&mut parsed, &directories, &files, &entries, &path_pool)?;
 
-        Ok(Self {
+        let mut archive = Self {
             path: path.to_path_buf(),
             file_size,
             header,
@@ -1256,7 +1271,19 @@ impl NxArchive {
             path_pool,
             blocks,
             integrity,
-        })
+        };
+
+        // Refine snapshot classification: only snapshots with a readable Meta (CNMT) DNCA
+        // are native DNCA snapshots; all others extract as file trees.
+        for si in 0..archive.snapshots.len() {
+            if !archive.snapshots[si].is_tree
+                && archive.read_snapshot_cnmt(&archive.snapshots[si]).is_err()
+            {
+                archive.snapshots[si].is_tree = true;
+            }
+        }
+
+        Ok(archive)
     }
 
     pub fn version(&self) -> (u16, u16) {
@@ -1296,14 +1323,7 @@ impl NxArchive {
     }
 
     pub fn has_native_snapshots(&self) -> bool {
-        self.snapshots
-            .iter()
-            .any(|s| !s.is_tree && s.kind != NxSnapshotKind::Dlc)
-            || self.snapshots.iter().any(|s| {
-                s.kind == NxSnapshotKind::Dlc
-                    && (s.flags & SNAP_FLAG_ADDON_TITLE_ID) == 0
-                    && s.content_id != [0u8; 16]
-            })
+        self.snapshots.iter().any(|s| !s.is_tree)
     }
 
     pub fn has_tree_snapshots(&self) -> bool {
@@ -1380,6 +1400,22 @@ impl NxArchive {
         Ok(())
     }
 
+    fn program_root(&self, app_root: &Path, app_idx: usize, prog_idx: Option<u32>) -> PathBuf {
+        let app = &self.applications[app_idx];
+        let multi_prog = app.program_count > 1;
+        let primary_prog_idx = if app.program_count > 0 {
+            Some(app.first_program)
+        } else {
+            None
+        };
+        match prog_idx {
+            Some(pi) if multi_prog && Some(pi) != primary_prog_idx => app_root
+                .join("programs")
+                .join(format!("{:016X}", self.programs[pi as usize].id)),
+            _ => app_root.to_path_buf(),
+        }
+    }
+
     /// Compute destination directory for each snapshot (mirrors `.nup` layout conventions).
     pub fn snapshot_destinations(&self, out_dir: &Path) -> Vec<PathBuf> {
         let multi_app = self.applications.len() > 1;
@@ -1410,8 +1446,9 @@ impl NxArchive {
         self.snapshots
             .iter()
             .map(|snap| {
-                let root = app_root(snap.application_index as usize);
-                let app = &self.applications[snap.application_index as usize];
+                let app_idx = snap.application_index as usize;
+                let root = app_root(app_idx);
+                let app = &self.applications[app_idx];
                 let multi_prog = app.program_count > 1;
                 let primary_prog_idx = if app.program_count > 0 {
                     Some(app.first_program)
@@ -1419,12 +1456,7 @@ impl NxArchive {
                     None
                 };
 
-                let prog_dir = match snap.program_index {
-                    Some(pi) if multi_prog && Some(pi) != primary_prog_idx => root
-                        .join("programs")
-                        .join(format!("{:016X}", self.programs[pi as usize].id)),
-                    _ => root.clone(),
-                };
+                let prog_dir = self.program_root(&root, app_idx, snap.program_index);
 
                 match snap.kind {
                     NxSnapshotKind::Base => {
@@ -1754,6 +1786,7 @@ impl NxArchive {
         &self,
         app_idx: u32,
         app_root: &Path,
+        used_dests: &mut BTreeSet<PathBuf>,
         cancelled: &AtomicBool,
         log: &mut L,
         progress: &mut P,
@@ -1780,14 +1813,13 @@ impl NxArchive {
         {
             program_indices.push(None);
         }
-        let multi_prog = program_indices.len() > 1;
-        for (p_pos, prog_idx_opt) in program_indices.iter().enumerate() {
+        for prog_idx_opt in program_indices {
             let chosen_si = app_snaps
                 .iter()
                 .copied()
                 .filter(|&si| {
                     let s = &self.snapshots[si];
-                    s.program_index == *prog_idx_opt && s.kind != NxSnapshotKind::Dlc
+                    s.program_index == prog_idx_opt && s.kind != NxSnapshotKind::Dlc
                 })
                 .max_by_key(|&si| {
                     let s = &self.snapshots[si];
@@ -1797,11 +1829,13 @@ impl NxArchive {
                 continue;
             };
             let active_snap = &self.snapshots[active_si];
-            let prog_root = if multi_prog && p_pos > 0 {
-                app_root.join("programs").join(p_pos.to_string())
-            } else {
-                app_root.to_path_buf()
-            };
+            let prog_root = self.program_root(app_root, app_idx as usize, prog_idx_opt);
+            if !used_dests.insert(prog_root.clone()) {
+                return Err(format!(
+                    "Duplicate NX snapshot destination: {}",
+                    prog_root.display()
+                ));
+            }
             let dv = active_snap
                 .display_version
                 .as_deref()
@@ -1895,6 +1929,12 @@ impl NxArchive {
                         .join(format!("{dlc_tid:016X}"))
                         .join("romfs")
                 };
+                if !used_dests.insert(dest.clone()) {
+                    return Err(format!(
+                        "Duplicate NX snapshot destination: {}",
+                        dest.display()
+                    ));
+                }
                 let (df, db) = self.extract_romfs_from_dnca(
                     si,
                     fi,
@@ -3438,10 +3478,10 @@ fn parse_catalog(
                         "history icon",
                     )?;
                     check_media_ref(nacp, &[MEDIA_TYPE_NACP], false, "history nacp")?;
-                    if cnt_l > 0 && first_l as usize != lcur {
+                    if first_l as usize != lcur {
                         return Err("NXSM localized range mismatch".to_string());
                     }
-                    if cnt_o > 0 && first_o as usize != ocur {
+                    if first_o as usize != ocur {
                         return Err("NXSM opaque range mismatch".to_string());
                     }
                     if lcur.checked_add(cnt_l).is_none_or(|v| v > loc_cnt)
@@ -3692,6 +3732,7 @@ fn validate_trees_and_identities(
         let mut logical_sum = 0u64;
         let mut has_exefs = false;
         let mut has_romfs = false;
+        let mut has_root_nca = false;
         let mut file_count = 0usize;
 
         // Iterative DFS to collect all nodes with cycle/duplicate detection and depth limit.
@@ -3714,11 +3755,15 @@ fn validate_trees_and_identities(
                         ..(entry.name_offset + entry.name_length as u64) as usize],
                 )
                 .map_err(|_| "Invalid UTF-8 path component".to_string())?;
-                if depth == 0 && entry.kind == 1 {
-                    if name == "exefs" {
-                        has_exefs = true;
-                    } else if name == "romfs" {
-                        has_romfs = true;
+                if depth == 0 {
+                    if entry.kind == 1 {
+                        if name == "exefs" {
+                            has_exefs = true;
+                        } else if name == "romfs" {
+                            has_romfs = true;
+                        }
+                    } else if name.to_ascii_lowercase().ends_with(".nca") {
+                        has_root_nca = true;
                     }
                 }
                 let child_path = if rel_path.is_empty() {
@@ -3787,14 +3832,12 @@ fn validate_trees_and_identities(
             return Err(format!("Duplicate NX snapshot identity at snapshot {si}"));
         }
 
-        let is_tree = snap.content_id == [0u8; 16]
-            && (snap.flags & SNAP_FLAG_ADDON_TITLE_ID) == 0
-            && snap.kind != NxSnapshotKind::Dlc
-            && has_exefs;
         let is_dlc_tree =
             snap.kind == NxSnapshotKind::Dlc && (snap.flags & SNAP_FLAG_ADDON_TITLE_ID) != 0;
 
-        snap.is_tree = is_tree || is_dlc_tree;
+        // Tentatively treat snapshots with root .nca files (other than addon-title-id DLC trees)
+        // as native DNCA; mount_with_header confirms whether a readable Meta (CNMT) DNCA exists.
+        snap.is_tree = is_dlc_tree || !has_root_nca;
         snap.has_exefs = has_exefs;
         snap.has_romfs = has_romfs;
         snap.file_count = file_count;
@@ -4082,6 +4125,7 @@ where
 
     let mut completed_files = 0usize;
     let mut completed_bytes = 0u64;
+    let mut used_dests = BTreeSet::new();
 
     // 1. Extract native decrypted NCA (DNCA) applications.
     let multi_app = archive.applications().len() > 1;
@@ -4102,24 +4146,25 @@ where
         } else {
             out_dir.join(format!("{:016X}", app.id))
         };
-        let (f, b) =
-            archive.extract_native_dnca_app(ai as u32, &app_root, cancelled, log, progress)?;
+        let (f, b) = archive.extract_native_dnca_app(
+            ai as u32,
+            &app_root,
+            &mut used_dests,
+            cancelled,
+            log,
+            progress,
+        )?;
         completed_files += f;
         completed_bytes = completed_bytes.saturating_add(b);
     }
 
-    // 2. Extract tree snapshots (exefs/ + romfs/ + DLC).
+    // 2. Extract tree snapshots (exefs/ + romfs/ + DLC + generic file trees).
     let dests = archive.snapshot_destinations(out_dir);
     let extractable: Vec<usize> = archive
         .snapshots()
         .iter()
         .enumerate()
-        .filter(|(_, snap)| {
-            snap.is_tree
-                || (!archive.has_native_snapshots()
-                    && snap.kind == NxSnapshotKind::Base
-                    && snap.file_count == 0)
-        })
+        .filter(|(_, snap)| snap.is_tree)
         .map(|(si, _)| si)
         .collect();
 
@@ -4151,7 +4196,6 @@ where
     };
 
     let extractable_count = extractable.len();
-    let mut used_dests = BTreeSet::new();
     for (idx, si) in extractable.into_iter().enumerate() {
         if state.cancelled.load(Ordering::SeqCst) {
             return Err("Extraction cancelled.".to_string());
@@ -4219,5 +4263,126 @@ mod tests {
         assert!(validate_language_tag("-en").is_err());
         assert!(validate_language_tag("en--us").is_err());
         assert!(validate_language_tag("en-123456789").is_err());
+    }
+
+    #[test]
+    fn header_page_padding_and_slot_validation() {
+        let mut page = vec![0u8; HEADER_PAGE_SIZE];
+        page[0..4].copy_from_slice(HEADER_MAGIC);
+        page[4..6].copy_from_slice(&0u16.to_le_bytes()); // major
+        page[6..8].copy_from_slice(&2u16.to_le_bytes()); // minor
+        page[8..12].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        page[12..14].copy_from_slice(&REQUIRED_FEATURES_PROFILE.to_le_bytes());
+        page[16..24].copy_from_slice(&HEADER_AREA_SIZE.to_le_bytes()); // archive_size
+        page[224..228].copy_from_slice(&CHECK_SIZE_BYTES.to_le_bytes());
+        let crc = crc32c(&page[0..252]);
+        page[252..256].copy_from_slice(&crc.to_le_bytes());
+
+        let parsed = parse_header_page(&page, "slot A").expect("valid header page");
+        assert!(validate_selected_header(&parsed, HEADER_AREA_SIZE).is_ok());
+
+        // Non-zero page padding invalidates only this slot so a valid sibling slot can be used.
+        let mut bad_pad = page.clone();
+        bad_pad[HEADER_SIZE] = 1;
+        assert!(parse_header_page(&bad_pad, "slot A").is_err());
+
+        // Unsupported feature bitmask is non-recoverable.
+        let mut bad_feat = page.clone();
+        bad_feat[12..14].copy_from_slice(&0x0002u16.to_le_bytes());
+        let crc = crc32c(&bad_feat[0..252]);
+        bad_feat[252..256].copy_from_slice(&crc.to_le_bytes());
+        let parsed_feat = parse_header_page(&bad_feat, "slot A").expect("CRC and padding valid");
+        assert!(matches!(
+            validate_selected_header(&parsed_feat, HEADER_AREA_SIZE),
+            Err(HeaderValidationError::Unsupported(_))
+        ));
+
+        // Declared archive_size past EOF is recoverable (allows fallback to older slot).
+        assert!(matches!(
+            validate_selected_header(&parsed, HEADER_AREA_SIZE - 1),
+            Err(HeaderValidationError::Recoverable(_))
+        ));
+    }
+
+    #[test]
+    fn program_root_uses_hex_program_id_for_non_primary() {
+        let archive = NxArchive {
+            path: PathBuf::new(),
+            file_size: 0,
+            header: NxHeader {
+                major: 0,
+                minor: 2,
+                archive_size: 0,
+                catalog_offset: 0,
+                catalog_size: 0,
+                media_offset: 0,
+                media_size: 0,
+                data_offset: 0,
+                data_size: 0,
+                manifest_offset: 0,
+                manifest_size: 0,
+                block_index_offset: 0,
+                block_count: 0,
+                integrity_offset: 0,
+                integrity_size: 0,
+                catalog_sha256: [0; 32],
+                manifest_sha256: [0; 32],
+                index_sha256: [0; 32],
+                generation: 1,
+                raw: [0; HEADER_SIZE],
+            },
+            applications: vec![NxApplicationInfo {
+                id: 0x0100_0000_0001_0000,
+                platform: NxPlatform::Switch1,
+                flags: 0,
+                first_program: 0,
+                program_count: 2,
+                first_snapshot: 0,
+                snapshot_count: 0,
+                title: None,
+                publisher: None,
+                metadata_snapshot: None,
+                required_firmware: None,
+            }],
+            programs: vec![
+                NxProgramInfo {
+                    id: 0x0100_0000_0001_0000,
+                    application_index: 0,
+                    kind: 0,
+                    flags: 0,
+                    content_id: [0; 16],
+                    first_snapshot: 0,
+                    snapshot_count: 0,
+                },
+                NxProgramInfo {
+                    id: 0x0100_0000_0001_0001,
+                    application_index: 0,
+                    kind: 0,
+                    flags: 0,
+                    content_id: [0; 16],
+                    first_snapshot: 0,
+                    snapshot_count: 0,
+                },
+            ],
+            snapshots: Vec::new(),
+            dependencies: Vec::new(),
+            source_resources: Vec::new(),
+            extra_files_root: None,
+            media: Vec::new(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            entries: Vec::new(),
+            block_refs: Vec::new(),
+            path_pool: Vec::new(),
+            blocks: Vec::new(),
+            integrity: Vec::new(),
+        };
+
+        let app_root = Path::new("/tmp/app_root");
+        assert_eq!(archive.program_root(app_root, 0, Some(0)), app_root);
+        assert_eq!(
+            archive.program_root(app_root, 0, Some(1)),
+            app_root.join("programs").join("0100000000010001")
+        );
     }
 }
