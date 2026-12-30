@@ -38,8 +38,10 @@ impl UnpackerApp {
                     "Add package files and an output folder to start".to_string()
                 } else if batch_kind == InputBatchKind::NupOnly {
                     "NUP archive extraction · no prod.keys required".to_string()
+                } else if batch_kind == InputBatchKind::NxOnly {
+                    "NX archive extraction · no prod.keys required".to_string()
                 } else if batch_kind == InputBatchKind::Mixed {
-                    "Cannot mix .nup and Switch package files. Extract them separately."
+                    "Cannot mix Switch packages, .nup, and .nx files. Extract them separately."
                         .to_string()
                 } else {
                     "Newest update merged with base · DLC saved separately".to_string()

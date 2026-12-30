@@ -333,6 +333,7 @@ pub enum InputBatchKind {
     Empty,
     SwitchPackages,
     NupOnly,
+    NxOnly,
     Mixed,
     Unsupported,
 }
@@ -380,26 +381,37 @@ pub fn is_nup_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_nx_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("nx"))
+        .unwrap_or(false)
+}
+
 pub fn classify_inputs(inputs: &[PathBuf]) -> InputBatchKind {
     if inputs.is_empty() {
         return InputBatchKind::Empty;
     }
     let mut has_switch_pkg = false;
     let mut has_nup = false;
+    let mut has_nx = false;
     for path in inputs {
         if is_switch_package_path(path) {
             has_switch_pkg = true;
         } else if is_nup_path(path) {
             has_nup = true;
+        } else if is_nx_path(path) {
+            has_nx = true;
         } else {
             return InputBatchKind::Unsupported;
         }
     }
-    match (has_switch_pkg, has_nup) {
-        (true, false) => InputBatchKind::SwitchPackages,
-        (false, true) => InputBatchKind::NupOnly,
-        (true, true) => InputBatchKind::Mixed,
-        (false, false) => InputBatchKind::Empty,
+    match (has_switch_pkg, has_nup, has_nx) {
+        (true, false, false) => InputBatchKind::SwitchPackages,
+        (false, true, false) => InputBatchKind::NupOnly,
+        (false, false, true) => InputBatchKind::NxOnly,
+        (false, false, false) => InputBatchKind::Empty,
+        _ => InputBatchKind::Mixed,
     }
 }
 
@@ -504,7 +516,7 @@ pub fn max_key_generation_in_keys(keys_path: &Path) -> Option<u32> {
     parse_max_key_generation_from_keys_str(&raw)
 }
 
-/// Pure-Rust Switch package (`.nsp`, `.nsz`, `.xci`, `.xcz`) and `.nup` extractor.
+/// Pure-Rust Switch package (`.nsp`, `.nsz`, `.xci`, `.xcz`), `.nup`, and `.nx` extractor.
 pub struct Extractor<L: FnMut(String), P: FnMut(ProgressEvent)> {
     pub keys: PathBuf,
     pub output: PathBuf,
@@ -533,16 +545,24 @@ impl<L: FnMut(String), P: FnMut(ProgressEvent)> Extractor<L, P> {
     pub fn extract(&mut self, inputs: &[PathBuf]) -> Result<(), String> {
         match classify_inputs(inputs) {
             InputBatchKind::Empty => {
-                Err("Choose at least one .nsp, .nsz, .xci, .xcz, or .nup file.".to_string())
+                Err("Choose at least one .nsp, .nsz, .xci, .xcz, .nup, or .nx file.".to_string())
             }
             InputBatchKind::Mixed => Err(
-                "Cannot mix .nup files with .nsp/.nsz/.xci/.xcz files in the same extraction run. Extract them separately."
+                "Cannot mix .nsp/.nsz/.xci/.xcz, .nup, and .nx files in the same extraction run. Extract them separately."
                     .to_string(),
             ),
             InputBatchKind::Unsupported => {
-                Err("All inputs must be .nsp, .nsz, .xci, .xcz, or .nup files.".to_string())
+                Err("All inputs must be .nsp, .nsz, .xci, .xcz, .nup, or .nx files.".to_string())
             }
             InputBatchKind::NupOnly => crate::nup::extract_nups(
+                inputs,
+                &self.output,
+                true,
+                &self.cancelled,
+                &mut self.log,
+                &mut self.progress,
+            ),
+            InputBatchKind::NxOnly => crate::nx::extract_nx_archives(
                 inputs,
                 &self.output,
                 true,
@@ -580,7 +600,19 @@ mod tests {
             InputBatchKind::NupOnly
         );
         assert_eq!(
+            classify_inputs(&[PathBuf::from("game.nx")]),
+            InputBatchKind::NxOnly
+        );
+        assert_eq!(
             classify_inputs(&[PathBuf::from("game.nsp"), PathBuf::from("game.nup")]),
+            InputBatchKind::Mixed
+        );
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("game.nup"), PathBuf::from("game.nx")]),
+            InputBatchKind::Mixed
+        );
+        assert_eq!(
+            classify_inputs(&[PathBuf::from("game.nsp"), PathBuf::from("game.nx")]),
             InputBatchKind::Mixed
         );
         assert_eq!(

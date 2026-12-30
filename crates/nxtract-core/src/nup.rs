@@ -829,7 +829,7 @@ where
     result
 }
 
-fn prepare_empty_output_dir(out_dir: &Path) -> Result<bool, String> {
+pub(crate) fn prepare_empty_output_dir(out_dir: &Path) -> Result<bool, String> {
     if out_dir.exists() {
         if !out_dir.is_dir() {
             return Err("Choose a new or empty output folder to avoid mixing dumps.".to_string());
@@ -846,7 +846,7 @@ fn prepare_empty_output_dir(out_dir: &Path) -> Result<bool, String> {
     }
 }
 
-fn cleanup_output_dir(out_dir: &Path, existed_before: bool) {
+pub(crate) fn cleanup_output_dir(out_dir: &Path, existed_before: bool) {
     if !existed_before {
         let _ = fs::remove_dir_all(out_dir);
     } else if let Ok(entries) = fs::read_dir(out_dir) {

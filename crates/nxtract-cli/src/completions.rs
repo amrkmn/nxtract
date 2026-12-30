@@ -170,10 +170,10 @@ _nxtract-cli() {
                         '(-o --output)'{-o,--output}'[Output directory]:output directory:_files -/' \
                         '--partition[Extract XCI partition(s) directly]:partition:(update normal secure logo all)' \
                         '--keys[Override path to prod.keys]:keys file:_files -g "*.keys"' \
-                        '--no-verify[Skip SHA-256 verification for NUP extraction]' \
+                        '--no-verify[Skip SHA-256 verification for NUP/NX extraction]' \
                         '(-q --quiet)'{-q,--quiet}'[Suppress progress updates]' \
                         '(-h --help)'{-h,--help}'[Print help message]' \
-                        '*:package file:_files -g "*.(nsp|nsz|xci|xcz|nup|NSP|NSZ|XCI|XCZ|NUP)"'
+                        '*:package file:_files -g "*.(nsp|nsz|xci|xcz|nup|nx|NSP|NSZ|XCI|XCZ|NUP|NX)"'
                     ;;
                 inspect)
                     _arguments -s -S \
@@ -190,7 +190,7 @@ _nxtract-cli() {
                     _arguments -s -S \
                         '(-h --help)'{-h,--help}'[Print help message]' \
                         '1:output directory:_files -/' \
-                        '*:package file:_files -g "*.(nsp|nsz|xci|xcz|nup|NSP|NSZ|XCI|XCZ|NUP)"'
+                        '*:package file:_files -g "*.(nsp|nsz|xci|xcz|nup|nx|NSP|NSZ|XCI|XCZ|NUP|NX)"'
                     ;;
                 verify)
                     _arguments -s -S \
@@ -236,7 +236,7 @@ complete -c nxtract-cli -n "not __fish_seen_subcommand_from $__nxtract_cli_comma
 complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -s o -l output -r -f -a "(__fish_complete_directories)" -d "Output directory"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -l partition -r -f -a "update normal secure logo all" -d "Extract XCI partition(s) directly"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -l keys -r -F -d "Override path to prod.keys"
-complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -l no-verify -d "Skip SHA-256 verification for NUP extraction"
+complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -l no-verify -d "Skip SHA-256 verification for NUP/NX extraction"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -s q -l quiet -d "Suppress progress updates"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from extract" -s h -l help -d "Print help message"
 
@@ -314,7 +314,7 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
                     @('--output', 'Output directory'),
                     @('--partition', 'Extract XCI partition(s) directly'),
                     @('--keys', 'Override path to prod.keys'),
-                    @('--no-verify', 'Skip SHA-256 verification for NUP extraction'),
+                    @('--no-verify', 'Skip SHA-256 verification for NUP/NX extraction'),
                     @('-q', 'Suppress progress updates'),
                     @('--quiet', 'Suppress progress updates'),
                     @('-h', 'Print help message'),

@@ -15,6 +15,7 @@ use crate::UnpackerApp;
 
 const OWN_LICENSE: &str = include_str!("../LICENSE");
 const NSTOOL_LICENSE: &str = include_str!("../licenses/NSTool-MIT.txt");
+const NXFORMAT_LICENSE: &str = include_str!("../licenses/NXFormat-MIT.txt");
 const GEIST_LICENSE: &str = include_str!("../licenses/Geist-OFL.txt");
 
 fn clickable_button(id: impl Into<ElementId>, disabled: bool) -> Button {
@@ -53,8 +54,7 @@ pub(crate) fn open_notice_dialog(
 impl UnpackerApp {
     pub(crate) fn open_paste_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paste_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("One path per line (quoted paths accepted)")
+            TextareaState::new(window, cx).placeholder("One path per line (quoted paths accepted)")
         });
         let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -199,15 +199,18 @@ impl UnpackerApp {
             Cross-platform Rust/GPUI rewrite following https://github.com/adombs/nsp-unpacker\n\
             Original NSP Unpacker copyright (c) 2026 adombs (MIT License).\n\
             This is an independent project and is not affiliated with or endorsed by the original author.\n\n\
-            Format design inspired by Switchbrew specifications and NSTool (MIT License).\n\n\
+            Format design inspired by Switchbrew specifications, NSTool (MIT License), and NXFormat (MIT License).\n\n\
             --- NXtract license ---\n\n\
             {}\n\n\
             --- NSTool-MIT.txt ---\n\n\
+            {}\n\n\
+            --- NXFormat-MIT.txt ---\n\n\
             {}\n\n\
             --- Geist-OFL.txt ---\n\n\
             {}",
             OWN_LICENSE.trim(),
             NSTOOL_LICENSE.trim(),
+            NXFORMAT_LICENSE.trim(),
             GEIST_LICENSE.trim(),
         );
         let credits_state = cx.new(|cx| TextareaState::new(window, cx).default_value(credits_body));

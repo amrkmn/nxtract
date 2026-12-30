@@ -29,17 +29,20 @@ impl UnpackerApp {
 
         let batch_kind = classify_inputs(&self.nsp_paths);
         let is_nup_mode = batch_kind == InputBatchKind::NupOnly;
+        let is_nx_mode = batch_kind == InputBatchKind::NxOnly;
+        let is_keyless_mode = is_nup_mode || is_nx_mode;
 
         let keys_ok = !keys_raw.is_empty() && expand_user_path(&keys_raw).is_file();
-        let tools_ready = is_nup_mode || keys_ok;
+        let tools_ready = is_keyless_mode || keys_ok;
 
         let tools_summary = if is_nup_mode {
             "NUP mode · prod.keys not required".to_string()
+        } else if is_nx_mode {
+            "NX mode · prod.keys not required".to_string()
         } else if keys_ok {
             "Ready · prod.keys found".to_string()
         } else {
-            "prod.keys not found · required for Switch packages, not .nup"
-                .to_string()
+            "prod.keys not found · required for Switch packages, not .nup/.nx".to_string()
         };
 
         // Folder status line
@@ -89,7 +92,7 @@ impl UnpackerApp {
         let files_summary = if entries.is_empty() {
             "Add Switch package files (base, updates, DLC)".to_string()
         } else if batch_kind == InputBatchKind::Mixed {
-            "Cannot mix .nup archives with Switch packages in one run. Remove one type."
+            "Cannot mix Switch packages, .nup, and .nx archives in one run. Remove other types."
                 .to_string()
         } else if is_nup_mode {
             if entries.len() == 1 {
@@ -97,6 +100,15 @@ impl UnpackerApp {
             } else {
                 format!(
                     "{} NUP archives · each extracted into its own subfolder",
+                    entries.len()
+                )
+            }
+        } else if is_nx_mode {
+            if entries.len() == 1 {
+                "1 NX archive · no keys needed".to_string()
+            } else {
+                format!(
+                    "{} NX archives · each extracted into its own subfolder",
                     entries.len()
                 )
             }
@@ -148,6 +160,14 @@ impl UnpackerApp {
                         Some(1) => "1 package · direct".to_string(),
                         Some(n) => format!("{n} packages · direct"),
                         None => "Direct NUP".to_string(),
+                    };
+                    (lbl, true)
+                }
+                NspKind::Nx => {
+                    let lbl = match entry.nup_package_count {
+                        Some(1) => "1 snapshot · direct".to_string(),
+                        Some(n) => format!("{n} snapshots · direct"),
+                        None => "Direct NX".to_string(),
                     };
                     (lbl, true)
                 }
@@ -290,9 +310,12 @@ impl UnpackerApp {
             .px(px(32.0))
             .py(px(18.0))
             // Subtitle
-            .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
-                "Merge a base game with its newest update. DLC is saved separately.",
-            ))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(pal.text_muted)
+                    .child("Merge a base game with its newest update. DLC is saved separately."),
+            )
             // Inline CLI PATH notice bar (shown when bundled nxtract-cli is missing, outdated, or updated)
             .when(show_cli_notice, |el| {
                 let (icon, icon_color, title, detail, action_label) = match cli_notice_state {

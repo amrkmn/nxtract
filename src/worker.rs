@@ -380,7 +380,7 @@ impl UnpackerApp {
                     window,
                     cx,
                     "Mixed file types",
-                    "Cannot mix NUP archives with standard Switch packages in the same extraction run. Extract them separately.",
+                    "Cannot mix Switch packages, NUP archives, and NX archives in the same extraction run. Extract them separately.",
                 );
                 return;
             }
@@ -393,7 +393,7 @@ impl UnpackerApp {
                 );
                 return;
             }
-            InputBatchKind::SwitchPackages | InputBatchKind::NupOnly => {}
+            InputBatchKind::SwitchPackages | InputBatchKind::NupOnly | InputBatchKind::NxOnly => {}
         }
 
         let requires_nsp_tools = batch_kind == InputBatchKind::SwitchPackages;

@@ -15,9 +15,11 @@ use indicatif::{ProgressBar, ProgressStyle};
 use nxtract_core::config::{config_path, load_config};
 use nxtract_core::extractor::{
     APP_NAME, APP_VERSION, InputBatchKind, ProgressEvent, ResumeStatus, check_resumable,
-    classify_inputs, detect_prod_keys, expand_user_path, is_nup_path, max_key_generation_in_keys,
+    classify_inputs, detect_prod_keys, expand_user_path, is_nup_path, is_nx_path,
+    max_key_generation_in_keys,
 };
 use nxtract_core::nup::{NupContainer, extract_nups};
+use nxtract_core::nx::{NxArchive, extract_nx_archives};
 use nxtract_core::switch::{
     FormatKind,
     cert::parse_cert_chain,
@@ -89,7 +91,7 @@ COMMANDS:
             -o, --output <DIR>    Output directory (must be new, empty, or resumable)
             --partition <NAME>    Extract XCI partition(s) directly (update, normal, secure, logo, or all)
             --keys <PATH>         Override path to prod.keys
-            --no-verify           Skip SHA-256 verification for NUP extraction
+            --no-verify           Skip SHA-256 verification for NUP/NX extraction
             -q, --quiet           Suppress progress updates (still prints errors)
 
     inspect <INPUT>...
@@ -853,6 +855,60 @@ fn cmd_inspect(inputs: &[PathBuf], keys_override: Option<&Path>) -> Result<(), S
         println!("File: {}", path.display());
         println!("Type: {ext} ({})", format_bytes(size));
 
+        if is_nx_path(path) {
+            let archive = NxArchive::open(path)?;
+            let (maj, min) = archive.version();
+            println!(
+                "Format: NX {maj}.{min} (generation {}, {} blocks)",
+                archive.generation(),
+                archive.block_count()
+            );
+            println!("Applications: {}", archive.applications().len());
+            for (ai, app) in archive.applications().iter().enumerate() {
+                println!("  [{ai}] {:016X} ({})", app.id, app.platform.label());
+                if let Some(ref title) = app.title {
+                    println!("      Title: {title}");
+                }
+                if let Some(ref publisher) = app.publisher {
+                    println!("      Publisher: {publisher}");
+                }
+                if let Some(fw) = app.required_firmware {
+                    println!("      Required firmware: {fw}");
+                }
+            }
+            println!("Programs: {}", archive.programs().len());
+            for (pi, prog) in archive.programs().iter().enumerate() {
+                println!("  [{pi}] {:016X} (app {})", prog.id, prog.application_index);
+            }
+            println!("Snapshots: {}", archive.snapshots().len());
+            for (si, snap) in archive.snapshots().iter().enumerate() {
+                let kind_tag = if snap.is_tree { "tree" } else { "native/other" };
+                let dv = snap
+                    .display_version
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                let addon = snap
+                    .addon_title_id()
+                    .map(|id| format!(" dlc={id:016X}"))
+                    .unwrap_or_default();
+                println!(
+                    "  [{si}] {} v{}{dv} [{kind_tag}{addon}] — {} files ({})",
+                    snap.kind.label(),
+                    snap.numeric_version,
+                    snap.file_count,
+                    format_bytes(snap.logical_size)
+                );
+            }
+            if !archive.source_resources().is_empty() {
+                println!("Source resources: {}", archive.source_resources().len());
+            }
+            if archive.has_extra_files() {
+                println!("Optional extra files: yes");
+            }
+            continue;
+        }
+
         if is_nup_path(path) {
             let container = NupContainer::open(path)?;
             println!("UUID: {}", hex_lower(container.uuid()));
@@ -1076,14 +1132,14 @@ fn cmd_extract(
         }
         InputBatchKind::Mixed => {
             return Err(
-                "Cannot mix NUP archives with standard Switch packages in the same extraction run."
+                "Cannot mix Switch packages, NUP archives, and NX archives in the same extraction run."
                     .to_string(),
             );
         }
         InputBatchKind::Unsupported => {
             return Err("All inputs must be supported Switch package files.".to_string());
         }
-        InputBatchKind::NupOnly | InputBatchKind::SwitchPackages => {}
+        InputBatchKind::NupOnly | InputBatchKind::NxOnly | InputBatchKind::SwitchPackages => {}
     }
 
     let started = Instant::now();
@@ -1115,6 +1171,8 @@ fn cmd_extract(
 
     let res = if batch_kind == InputBatchKind::NupOnly {
         extract_nups(inputs, output, verify, &cancelled, &mut log, &mut progress)
+    } else if batch_kind == InputBatchKind::NxOnly {
+        extract_nx_archives(inputs, output, verify, &cancelled, &mut log, &mut progress)
     } else {
         let keys_path = resolve_keys(keys_override)
             .filter(|p| p.is_file())

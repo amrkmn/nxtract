@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui_kit::*;
-use nxtract_core::extractor::is_nup_path;
+use nxtract_core::extractor::{is_nup_path, is_nx_path};
 use nxtract_core::nup::{NupContainer, NupPackageKind};
+use nxtract_core::nx::{NxArchive, NxSnapshotKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NspKind {
@@ -14,6 +15,7 @@ pub enum NspKind {
     Update,
     Dlc,
     Nup,
+    Nx,
     Unknown,
 }
 
@@ -24,6 +26,7 @@ impl NspKind {
             Self::Update => "Update",
             Self::Dlc => "DLC",
             Self::Nup => "NUP",
+            Self::Nx => "NX",
             Self::Unknown => "NSP",
         }
     }
@@ -71,6 +74,33 @@ pub fn inspect_nup_summary(path: &Path) -> Option<NupEntrySummary> {
         title_name,
         version_label,
         package_count: pkgs.len(),
+    })
+}
+
+pub fn inspect_nx_summary(path: &Path) -> Option<NupEntrySummary> {
+    let archive = NxArchive::open(path).ok()?;
+    let title_name = archive.applications().first().and_then(|a| a.title.clone());
+    let snaps = archive.snapshots();
+    let newest_update = snaps
+        .iter()
+        .filter(|s| s.kind.is_update())
+        .max_by_key(|s| s.numeric_version);
+    let primary = newest_update
+        .or_else(|| snaps.iter().find(|s| s.kind == NxSnapshotKind::Base))
+        .or_else(|| snaps.first())?;
+    let version_label = if let Some(ref dv) = primary.display_version {
+        if dv.starts_with('v') || dv.starts_with('V') {
+            dv.clone()
+        } else {
+            format!("v{dv}")
+        }
+    } else {
+        format_title_version(primary.numeric_version)
+    };
+    Some(NupEntrySummary {
+        title_name,
+        version_label,
+        package_count: snaps.len(),
     })
 }
 
@@ -142,7 +172,8 @@ fn parse_nsp_entry(
 
     let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
-    if is_nup_path(path) {
+    if is_nup_path(path) || is_nx_path(path) {
+        let is_nx = is_nx_path(path);
         let summary = nup_cache.get(path).and_then(|s| s.as_ref());
         let display_name = summary
             .and_then(|s| s.title_name.clone())
@@ -155,7 +186,7 @@ fn parse_nsp_entry(
             path: path.to_path_buf(),
             display_name,
             file_name,
-            kind: NspKind::Nup,
+            kind: if is_nx { NspKind::Nx } else { NspKind::Nup },
             base_group: None,
             version_num: None,
             version_label,

@@ -31,12 +31,12 @@ use gpui_kit::*;
 use nxtract_core::config::{AppConfig, ThemePref, load_config, save_config};
 use nxtract_core::extractor::{
     APP_NAME, ResumeStatus, check_resumable, detect_prod_keys, expand_user_path, is_nup_path,
-    is_switch_package_path,
+    is_nx_path, is_switch_package_path,
 };
 
 use ui::{
     AppAssets, ICON_DOWNLOAD, NspEntryMeta, NspKind, NupEntrySummary, UiPalette,
-    analyze_nsp_entries, app_icon_asset, icon_svg, inspect_nup_summary,
+    analyze_nsp_entries, app_icon_asset, icon_svg, inspect_nup_summary, inspect_nx_summary,
 };
 
 pub(crate) const UI_FONT_FAMILY: &str = "Geist";
@@ -362,7 +362,8 @@ impl UnpackerApp {
     }
 
     pub(crate) fn dismiss_cli_path_notice(&mut self, cx: &mut Context<Self>) {
-        let should_persist_dismiss = matches!(self.cli_path_notice, CliPathNotice::Available { .. });
+        let should_persist_dismiss =
+            matches!(self.cli_path_notice, CliPathNotice::Available { .. });
         self.cli_path_notice = CliPathNotice::Hidden;
         if should_persist_dismiss {
             self.cli_path_notice_dismissed = true;
@@ -453,7 +454,10 @@ impl UnpackerApp {
                         .flatten()
                         .map(|e| e.path())
                         .filter(|child| {
-                            child.is_file() && (is_nup_path(child) || is_switch_package_path(child))
+                            child.is_file()
+                                && (is_nup_path(child)
+                                    || is_nx_path(child)
+                                    || is_switch_package_path(child))
                         })
                         .collect();
                     sub_files.sort();
@@ -483,6 +487,9 @@ impl UnpackerApp {
             if !self.nsp_paths.contains(&path) {
                 if is_nup_path(&path) && !self.nup_cache.contains_key(&path) {
                     let summary = inspect_nup_summary(&path);
+                    self.nup_cache.insert(path.clone(), summary);
+                } else if is_nx_path(&path) && !self.nup_cache.contains_key(&path) {
+                    let summary = inspect_nx_summary(&path);
                     self.nup_cache.insert(path.clone(), summary);
                 }
                 self.nsp_paths.push(path);

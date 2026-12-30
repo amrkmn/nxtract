@@ -83,7 +83,7 @@ impl UnpackerApp {
             NspKind::Base => (pal.base_bg, pal.base_fg),
             NspKind::Update => (pal.update_bg, pal.update_fg),
             NspKind::Dlc => (pal.dlc_bg, pal.dlc_fg),
-            NspKind::Nup => (pal.base_bg, pal.base_fg),
+            NspKind::Nup | NspKind::Nx => (pal.base_bg, pal.base_fg),
             NspKind::Unknown => (pal.neutral_badge_bg, pal.neutral_badge_fg),
         };
         div()
