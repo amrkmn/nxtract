@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- Added pure-Rust `.nx` archive inspection and extraction, including native decrypted NCA (DNCA) and BKTR extraction support, header fallback, tree detection, program path handling, and NXSM fixes.
+- Hardened `.nx` parsing and streaming memory usage, and improved async GUI responsiveness.
+- Added a byte-level progress bar and `--quiet` flag to `nxtract-cli verify`, and parallelized byte-for-byte verification while dropping the `sha2` dependency from `nxtract-cli`.
+- Unified progress stages, log formatting, and GUI status synchronization across extraction backends.
+- Simplified and deduplicated code across `nxtract-core`, `nxtract-cli`, and the GUI crate.
+- Updated workspace dependencies (`dirs 7`, `gpui-kit 1.2`, `indicatif 0.18`, `aes 0.9`, `ctr 0.10`, `hmac 0.13`, `lz4_flex 1.0`, `rsa 0.10`, `sha2 0.11`, `zstd 0.14`) and adapted `cipher`/`hmac`/`rsa` API usage, resolving all 6 `forge audit` vulnerabilities (`rsa`, `zbus`, `zvariant`) and removing the `number_prefix` warning.
+- Set `X-AppImage-Version` in the Linux AppImage desktop entry.
+
 ## 0.2.2
 
 - Streamed `.ncz` decompression directly from `.nsz` and `.xcz` containers without writing intermediate `.ncz` files, reused `AES-128-CTR` ciphers per section, and switched `NCZBLOCK` decoding to bounded bulk zstd decompression with a streaming fallback for oversized blocks.
