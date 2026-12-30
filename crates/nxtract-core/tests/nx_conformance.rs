@@ -106,7 +106,7 @@ fn source_resource_v03_detected() {
 }
 
 #[test]
-fn native_dnca_archive_gives_clear_extract_error() {
+fn native_dnca_archive_is_parsed_and_exefs_attempted() {
     let tmp = TempDir::new().unwrap();
     let out = tmp.path().join("out");
     let cancelled = AtomicBool::new(false);
@@ -119,10 +119,16 @@ fn native_dnca_archive_gives_clear_extract_error() {
         &mut |l| logs.push(l),
         &mut |_| {},
     );
-    let err = res.expect_err("Expected native DNCA .nx archive extraction to return an error");
+    // The synthetic fixture in Lichii (from older nxformat d0c45874) wrote name_len = 0xFFFFFFFF
+    // on the root RomFS dir entry; confirm our pipeline gets past DNCA/CNMT/ExeFS and catches it.
+    let err = res.expect_err("Expected malformed synthetic RomFS root name_len to be rejected");
     assert!(
-        err.contains("DNCA") && err.contains("not supported yet"),
-        "Unexpected error message: {err}"
+        err.contains("RomFS dir entry name") && err.contains("4294967295"),
+        "Unexpected error: {err}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("ExeFS:")),
+        "Expected ExeFS extraction to run before RomFS validation; logs: {logs:?}"
     );
 }
 

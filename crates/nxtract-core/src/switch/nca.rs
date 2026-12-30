@@ -24,6 +24,7 @@ const MAX_CNMT_SIZE: u64 = 16 * 1024 * 1024;
 pub enum NcaMagic {
     Nca3,
     Nca2,
+    Dnca,
 }
 
 impl NcaMagic {
@@ -31,6 +32,7 @@ impl NcaMagic {
         match self {
             Self::Nca3 => "NCA3",
             Self::Nca2 => "NCA2",
+            Self::Dnca => "DNCA",
         }
     }
 }
@@ -360,24 +362,25 @@ impl FsHeader {
         };
 
         let patch = &raw[0x100..0x140];
-        let bktr_info = if encryption_type == EncryptionType::AesCtrEx {
-            let relocation_offset = u64::from_le_bytes(patch[0x00..0x08].try_into().unwrap());
-            let relocation_size = u64::from_le_bytes(patch[0x08..0x10].try_into().unwrap());
-            let relocation_magic: [u8; 4] = patch[0x10..0x14].try_into().unwrap();
-            let subsection_offset = u64::from_le_bytes(patch[0x20..0x28].try_into().unwrap());
-            let subsection_size = u64::from_le_bytes(patch[0x28..0x30].try_into().unwrap());
-            let subsection_magic: [u8; 4] = patch[0x30..0x34].try_into().unwrap();
-            Some(BktrPatchInfo {
-                relocation_offset,
-                relocation_size,
-                relocation_magic,
-                subsection_offset,
-                subsection_size,
-                subsection_magic,
-            })
-        } else {
-            None
-        };
+        let relocation_magic: [u8; 4] = patch[0x10..0x14].try_into().unwrap();
+        let subsection_magic: [u8; 4] = patch[0x30..0x34].try_into().unwrap();
+        let bktr_info =
+            if encryption_type == EncryptionType::AesCtrEx || &relocation_magic == b"BKTR" {
+                let relocation_offset = u64::from_le_bytes(patch[0x00..0x08].try_into().unwrap());
+                let relocation_size = u64::from_le_bytes(patch[0x08..0x10].try_into().unwrap());
+                let subsection_offset = u64::from_le_bytes(patch[0x20..0x28].try_into().unwrap());
+                let subsection_size = u64::from_le_bytes(patch[0x28..0x30].try_into().unwrap());
+                Some(BktrPatchInfo {
+                    relocation_offset,
+                    relocation_size,
+                    relocation_magic,
+                    subsection_offset,
+                    subsection_size,
+                    subsection_magic,
+                })
+            } else {
+                None
+            };
 
         let ctr_u64 = u64::from_le_bytes(raw[0x140..0x148].try_into().unwrap());
         let section_ctr = ctr_u64.to_be_bytes();
@@ -543,7 +546,263 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
+/// Streaming reader for a plaintext BKTR-patched RomFS section inside a decrypted (`DNCA`) NCA.
+pub struct PlainPatchedRomfsReader<B: Read + Seek, P: Read + Seek> {
+    base: B,
+    patch: P,
+    relocation: RelocationTable,
+    pos: u64,
+}
+
+impl<B: Read + Seek, P: Read + Seek> PlainPatchedRomfsReader<B, P> {
+    pub fn new(base: B, patch: P, relocation: RelocationTable) -> Self {
+        Self {
+            base,
+            patch,
+            relocation,
+            pos: 0,
+        }
+    }
+}
+
+impl<B: Read + Seek, P: Read + Seek> Read for PlainPatchedRomfsReader<B, P> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.relocation.total_size {
+            return Ok(0);
+        }
+        let Some(entry) = self.relocation.find(self.pos) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("No BKTR relocation entry covering offset 0x{:X}", self.pos),
+            ));
+        };
+        let within = self.pos - entry.virt_start;
+        let avail = (entry.virt_end - self.pos) as usize;
+        let to_read = buf.len().min(avail);
+        let phys = entry
+            .phys_offset
+            .checked_add(within)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "BKTR offset overflow"))?;
+        let n = if entry.is_patch {
+            self.patch.seek(SeekFrom::Start(phys))?;
+            self.patch.read(&mut buf[..to_read])?
+        } else {
+            self.base.seek(SeekFrom::Start(phys))?;
+            self.base.read(&mut buf[..to_read])?
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<B: Read + Seek, P: Read + Seek> Seek for PlainPatchedRomfsReader<B, P> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => self.relocation.total_size as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
 impl<R: Read + Seek> Nca<R> {
+    /// Open an already-decrypted (`DNCA`) NCA stream without `prod.keys`.
+    pub fn open_decrypted(mut reader: R) -> Result<Self, String> {
+        let total_len =
+            stream_len(&mut reader).map_err(|e| format!("Failed to determine NCA size: {e}"))?;
+        if total_len < NCA_HEADER_SIZE as u64 {
+            return Err(format!("NCA too small ({total_len} bytes)"));
+        }
+
+        let mut raw = [0u8; NCA_HEADER_SIZE];
+        read_exact_at(&mut reader, 0, &mut raw)
+            .map_err(|e| format!("Failed to read NCA header: {e}"))?;
+
+        if &raw[0x200..0x204] != b"DNCA" {
+            return Err(format!(
+                "Expected decrypted DNCA header magic, got {:?}",
+                String::from_utf8_lossy(&raw[0x200..0x204])
+            ));
+        }
+
+        let distribution_type = DistributionType::from_u8(raw[0x204]);
+        let content_type = NcaContentType::from_u8(raw[0x205]);
+        let key_gen_old = raw[0x206];
+        let kaek_type = KeyAreaKeyType::from_u8(raw[0x207])?;
+        let content_size = u64::from_le_bytes(raw[0x208..0x210].try_into().unwrap());
+        let program_id = u64::from_le_bytes(raw[0x210..0x218].try_into().unwrap());
+        let content_index = u32::from_le_bytes(raw[0x218..0x21C].try_into().unwrap());
+        let sdk_addon_version = u32::from_le_bytes(raw[0x21C..0x220].try_into().unwrap());
+        let key_gen_new = raw[0x220];
+
+        let mut rights_id = [0u8; 16];
+        rights_id.copy_from_slice(&raw[0x230..0x240]);
+
+        let mut section_entries = [SectionEntry {
+            media_start_offset: 0,
+            media_end_offset: 0,
+            enabled: 0,
+        }; 4];
+        for (i, entry) in section_entries.iter_mut().enumerate() {
+            let off = 0x240 + i * 0x10;
+            let media_start_offset = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let media_end_offset = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+            let enabled = raw[off + 8];
+            *entry = SectionEntry {
+                media_start_offset,
+                media_end_offset,
+                enabled,
+            };
+        }
+
+        let mut fs_headers: [Option<FsHeader>; 4] = [None, None, None, None];
+        for (i, fs_slot) in fs_headers.iter_mut().enumerate() {
+            let sec = section_entries[i];
+            if !sec.is_present() {
+                continue;
+            }
+            if sec.byte_end() > total_len {
+                return Err(format!(
+                    "NCA section {i} (0x{:X}..0x{:X}) exceeds stream length 0x{total_len:X}",
+                    sec.byte_offset(),
+                    sec.byte_end()
+                ));
+            }
+            let hash_off = 0x280 + i * 32;
+            let expected_hash = &raw[hash_off..hash_off + 32];
+            let fs_off = 0x400 + i * 0x200;
+            let fs_raw: &[u8; 0x200] = raw[fs_off..fs_off + 0x200].try_into().unwrap();
+            let actual_hash = sha256_bytes(fs_raw);
+            if actual_hash.as_slice() != expected_hash {
+                return Err(format!("NCA section {i} FsHeader SHA-256 mismatch"));
+            }
+            let fs_hdr = FsHeader::parse(fs_raw)?;
+            if fs_hdr.encryption_type != EncryptionType::None {
+                return Err(format!(
+                    "DNCA section {i} declares non-plaintext encryption ({:?})",
+                    fs_hdr.encryption_type
+                ));
+            }
+            *fs_slot = Some(fs_hdr);
+        }
+
+        let header = NcaHeader {
+            magic: NcaMagic::Dnca,
+            distribution_type,
+            content_type,
+            key_gen_old,
+            key_gen_new,
+            kaek_type,
+            content_size,
+            program_id,
+            content_index,
+            sdk_addon_version,
+            rights_id,
+            section_entries,
+            fs_headers,
+        };
+
+        Ok(Self {
+            reader,
+            stream_len: total_len,
+            header,
+            ctr_key: [0u8; 16],
+            xts_key: None,
+        })
+    }
+
+    /// True if section `idx` carries a valid BKTR patch relocation table.
+    pub fn has_bktr_patch(&self, idx: usize) -> bool {
+        self.header
+            .fs_headers
+            .get(idx)
+            .and_then(|h| h.as_ref())
+            .and_then(|h| h.bktr_info)
+            .is_some_and(|b| &b.relocation_magic == b"BKTR" && b.relocation_size > 0)
+    }
+
+    /// Open a BKTR-patched `RomFS` section from decrypted (`DNCA`) patch and base NCAs.
+    #[allow(clippy::type_complexity)]
+    pub fn open_decrypted_patched_romfs_section<'a, B: Read + Seek>(
+        &'a mut self,
+        patch_idx: usize,
+        base: &'a mut Nca<B>,
+        base_idx: usize,
+    ) -> Result<
+        RomFs<
+            NcaDataReader<
+                PlainPatchedRomfsReader<NcaSectionReader<&'a mut B>, NcaSectionReader<&'a mut R>>,
+            >,
+        >,
+        String,
+    > {
+        let fs_hdr = self
+            .header
+            .fs_headers
+            .get(patch_idx)
+            .and_then(|h| h.as_ref())
+            .cloned()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
+        if fs_hdr.fs_type != FsType::RomFs {
+            return Err(format!(
+                "Patch NCA section {patch_idx} is {:?}, not RomFs",
+                fs_hdr.fs_type
+            ));
+        }
+        let ivfc = fs_hdr
+            .ivfc_info
+            .as_ref()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} is missing IVFC info"))?;
+        let data_level = *ivfc
+            .data_level()
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} IVFC has no data level"))?;
+        let bktr = fs_hdr
+            .bktr_info
+            .filter(|b| &b.relocation_magic == b"BKTR" && b.relocation_size > 0)
+            .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
+        if bktr.relocation_size > MAX_HASH_TABLE_SIZE {
+            return Err("BKTR relocation table exceeds maximum allowed size".to_string());
+        }
+
+        let mut patch_raw = self.open_section_raw(patch_idx)?;
+        let mut rel = vec![0u8; bktr.relocation_size as usize];
+        read_exact_at(&mut patch_raw, bktr.relocation_offset, &mut rel)
+            .map_err(|e| format!("Failed to read plaintext BKTR relocation table: {e}"))?;
+        let relocation = RelocationTable::parse(&rel)?;
+
+        let base_raw = base.open_section_raw(base_idx)?;
+        let patched = PlainPatchedRomfsReader::new(base_raw, patch_raw, relocation);
+        let mut romfs_sub = SubReader::new(
+            patched,
+            data_level.logical_offset,
+            data_level.hash_data_size,
+        )
+        .map_err(|e| format!("Failed to open patched RomFS data region: {e}"))?;
+
+        if let Some(ci) = fs_hdr.compression_info.filter(CompressionInfo::is_valid) {
+            if ci.bucket_size > MAX_HASH_TABLE_SIZE {
+                return Err("NCA compression table exceeds maximum allowed size".to_string());
+            }
+            let mut buf = vec![0u8; ci.bucket_size as usize];
+            read_exact_at(&mut romfs_sub, ci.bucket_offset, &mut buf)
+                .map_err(|e| format!("Failed to read patched NCA compression table: {e}"))?;
+            let ct = CompressionTable::parse(&buf)?;
+            RomFs::open(NcaDataReader::Compressed(CompressedReader::new(
+                romfs_sub, ct,
+            )))
+        } else {
+            RomFs::open(NcaDataReader::Linear(romfs_sub))
+        }
+    }
+
     /// Open and decrypt the header of an NCA3 or NCA2 stream.
     pub fn open(mut reader: R, keys: &KeySet, title_keys: &TitleKeyStore) -> Result<Self, String> {
         let total_len =
@@ -1402,7 +1661,7 @@ impl<R: Read + Seek> Nca<R> {
             .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
         let bktr = fs_hdr
             .bktr_info
-            .filter(BktrPatchInfo::is_valid)
+            .filter(|b| &b.relocation_magic == b"BKTR" && b.relocation_size > 0)
             .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
         if bktr.relocation_size > MAX_HASH_TABLE_SIZE || bktr.subsection_size > MAX_HASH_TABLE_SIZE
         {

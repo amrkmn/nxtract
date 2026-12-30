@@ -98,7 +98,7 @@ When extracting multiple `.nup` or `.nx` files in one run, each archive goes int
 Notes:
 - `.nsp` and `.xci` packages stream directly from their containers with multi-threaded RomFS extraction (zero intermediate NCA copies on disk).
 - `.nsz` and `.xcz` payloads stream directly from their containers in pure Rust (solid and block-compressed) with bounded parallel decompression (no intermediate `.ncz` copy on disk).
-- `.nup` and `.nx` require no keys. For `.nx` (NXFormat `0.2` and `0.3`), extracted tree snapshots (`exefs/`/`romfs/`) are unpacked directly; native decrypted NCA (`DNCA`) snapshots can be inspected with `nxtract-cli inspect`, while RomFS/ExeFS unpacking for `DNCA` snapshots is not yet supported.
+- `.nup` and `.nx` require no keys. `.nx` (NXFormat `0.2` and `0.3`) extracts both tree snapshots (`exefs/`/`romfs/` from `.nup` or folders) and native decrypted NCA (`DNCA`) snapshots (including BKTR updates and DLC from `.nsp`/`.xci`).
 - Updates require their matching base game. DLCs can be unpacked alone.
 
 ## Building from source

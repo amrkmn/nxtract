@@ -1,6 +1,6 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::extractor::ProgressEvent;
 use crate::nup::{checked_name, cleanup_output_dir, format_size, prepare_empty_output_dir};
+use crate::switch::cnmt::{Cnmt, ContentType};
+use crate::switch::nca::{FsType, Nca, NcaContentType};
 
 const HEADER_MAGIC: &[u8; 4] = b"NXAR";
 const HEADER_SIZE: usize = 256;
@@ -86,6 +88,8 @@ const MAX_SOURCE_RESOURCES: usize = 4_096;
 const MAX_DIR_DEPTH: usize = 256;
 const MAX_BLOCK_LOGICAL_SIZE: u32 = 1024 * 1024;
 const MAX_BLOCK_STORED_SIZE: u32 = 1024 * 1024 + 64 * 1024;
+const NX_READER_CACHE_BLOCKS: usize = 8;
+const DEP_KIND_REQUIRED_BASE: u8 = 1;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const EMPTY_SHA256: [u8; 32] = [
     0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8, 0x99, 0x6F, 0xB9, 0x24,
@@ -255,6 +259,12 @@ pub struct NxProgramInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct NxDependencyInfo {
+    pub kind: u8,
+    pub target_identity: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
 pub struct NxSnapshotInfo {
     pub application_index: u32,
     pub program_index: Option<u32>,
@@ -265,6 +275,8 @@ pub struct NxSnapshotInfo {
     pub logical_size: u64,
     pub display_version: Option<String>,
     pub content_id: [u8; 16],
+    pub first_dependency: u32,
+    pub dependency_count: u32,
     pub identity: [u8; 32],
     pub build_id: [u8; 32],
     pub required_firmware: Option<u32>,
@@ -335,6 +347,7 @@ struct FileRecord {
     logical_size: u64,
     first_block_ref: u32,
     block_count: u32,
+    chunk_size_log2: u8,
     content_sha256: [u8; 32],
 }
 
@@ -372,6 +385,7 @@ pub struct NxArchive {
     applications: Vec<NxApplicationInfo>,
     programs: Vec<NxProgramInfo>,
     snapshots: Vec<NxSnapshotInfo>,
+    dependencies: Vec<NxDependencyInfo>,
     source_resources: Vec<NxSourceResourceInfo>,
     extra_files_root: Option<u32>,
     media: Vec<MediaRecord>,
@@ -711,7 +725,8 @@ fn validate_zstd_frame_header(frame: &[u8], expected_logical_size: usize) -> Res
     Ok(())
 }
 
-fn decode_zstd_block(
+fn decode_zstd_block_with_ctx(
+    dctx: &mut zstd::zstd_safe::DCtx<'_>,
     frame: &[u8],
     expected_logical_size: usize,
     out: &mut Vec<u8>,
@@ -729,7 +744,6 @@ fn decode_zstd_block(
 
     out.clear();
     out.resize(expected_logical_size, 0);
-    let mut dctx = zstd::zstd_safe::DCtx::create();
     dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(20))
         .map_err(|_| "Failed to set Zstandard window limit".to_string())?;
     let written = dctx.decompress(out.as_mut_slice(), frame).map_err(|code| {
@@ -744,6 +758,139 @@ fn decode_zstd_block(
         ));
     }
     Ok(())
+}
+
+fn decode_zstd_block(
+    frame: &[u8],
+    expected_logical_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    decode_zstd_block_with_ctx(&mut dctx, frame, expected_logical_size, out)
+}
+
+/// Random-access `Read + Seek` view over a logical file inside an `NxArchive`,
+/// verifying per-block CRC-32C slices on cache misses.
+struct NxFileReader<'a> {
+    archive: &'a NxArchive,
+    src: File,
+    file_idx: usize,
+    logical_size: u64,
+    chunk_size: u64,
+    pos: u64,
+    cache: VecDeque<(u32, Vec<u8>)>,
+    raw_buf: Vec<u8>,
+    dctx: zstd::zstd_safe::DCtx<'static>,
+}
+
+impl<'a> NxFileReader<'a> {
+    fn open(archive: &'a NxArchive, file_idx: usize) -> Result<Self, String> {
+        let rec = archive
+            .files
+            .get(file_idx)
+            .ok_or_else(|| format!("NX file index {file_idx} out of bounds"))?;
+        let src = File::open(&archive.path)
+            .map_err(|e| format!("Failed to open {}: {e}", archive.path.display()))?;
+        Ok(Self {
+            archive,
+            src,
+            file_idx,
+            logical_size: rec.logical_size,
+            chunk_size: 1u64 << rec.chunk_size_log2,
+            pos: 0,
+            cache: VecDeque::with_capacity(NX_READER_CACHE_BLOCKS),
+            raw_buf: Vec::new(),
+            dctx: zstd::zstd_safe::DCtx::create(),
+        })
+    }
+
+    fn load_block(&mut self, block_ref_offset: usize) -> Result<&[u8], String> {
+        let rec = &self.archive.files[self.file_idx];
+        let block_id = self.archive.block_refs[rec.first_block_ref as usize + block_ref_offset];
+        if let Some(pos) = self.cache.iter().position(|(id, _)| *id == block_id)
+            && let Some(entry) = self.cache.remove(pos)
+        {
+            self.cache.push_front(entry);
+            return Ok(self.cache[0].1.as_slice());
+        }
+
+        let blk = &self.archive.blocks[block_id as usize];
+        let mut logical = Vec::with_capacity(blk.logical_size as usize);
+        match blk.codec {
+            NxCodec::Raw => {
+                logical.resize(blk.stored_size as usize, 0);
+                read_exact_at(&mut self.src, blk.data_offset, &mut logical)?;
+            }
+            NxCodec::Zstd => {
+                self.raw_buf.resize(blk.stored_size as usize, 0);
+                read_exact_at(&mut self.src, blk.data_offset, &mut self.raw_buf)?;
+                decode_zstd_block_with_ctx(
+                    &mut self.dctx,
+                    &self.raw_buf,
+                    blk.logical_size as usize,
+                    &mut logical,
+                )?;
+            }
+        }
+        verify_block_slice_crcs(
+            &logical,
+            &self.archive.integrity,
+            blk.first_check,
+            block_id as usize,
+        )?;
+        if self.cache.len() >= NX_READER_CACHE_BLOCKS {
+            self.cache.pop_back();
+        }
+        self.cache.push_front((block_id, logical));
+        Ok(self.cache[0].1.as_slice())
+    }
+}
+
+impl Read for NxFileReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.logical_size {
+            return Ok(0);
+        }
+        let block_idx = (self.pos / self.chunk_size) as usize;
+        let in_block = (self.pos % self.chunk_size) as usize;
+        let max_file = (self.logical_size - self.pos) as usize;
+        let block = self
+            .load_block(block_idx)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let avail = block.len().saturating_sub(in_block);
+        let n = buf.len().min(avail).min(max_file);
+        buf[..n].copy_from_slice(&block[in_block..in_block + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for NxFileReader<'_> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => self.logical_size as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
 }
 
 fn verify_block_slice_crcs(
@@ -1098,6 +1245,7 @@ impl NxArchive {
             applications: parsed.applications,
             programs: parsed.programs,
             snapshots: parsed.snapshots,
+            dependencies: parsed.dependencies,
             source_resources: parsed.source_resources,
             extra_files_root: parsed.extra_files_root,
             media,
@@ -1301,6 +1449,471 @@ impl NxArchive {
                 }
             })
             .collect()
+    }
+
+    fn snapshot_nca_map(&self, root_dir: u32) -> HashMap<String, usize> {
+        let mut map = HashMap::new();
+        let dir = &self.directories[root_dir as usize];
+        for ei in dir.first_entry..dir.first_entry + dir.entry_count {
+            let entry = &self.entries[ei as usize];
+            if entry.kind == 2 {
+                let name = self.dir_name(entry).to_ascii_lowercase();
+                if name.ends_with(".nca") {
+                    map.insert(name, entry.target_index as usize);
+                }
+            }
+        }
+        map
+    }
+
+    fn read_snapshot_cnmt(&self, snap: &NxSnapshotInfo) -> Result<Cnmt, String> {
+        let nca_map = self.snapshot_nca_map(snap.root_directory);
+        if snap.content_id != [0u8; 16] {
+            let hex = hex_lower(&snap.content_id);
+            for candidate in [format!("{hex}.nca"), format!("{hex}.cnmt.nca")] {
+                if let Some(&fi) = nca_map.get(&candidate) {
+                    let reader = NxFileReader::open(self, fi)?;
+                    let mut nca = Nca::open_decrypted(reader)?;
+                    if nca.header().content_type == NcaContentType::Meta {
+                        return nca.read_cnmt();
+                    }
+                }
+            }
+        }
+        for &fi in nca_map.values() {
+            let reader = NxFileReader::open(self, fi)?;
+            if let Ok(mut nca) = Nca::open_decrypted(reader)
+                && nca.header().content_type == NcaContentType::Meta
+            {
+                return nca.read_cnmt();
+            }
+        }
+        Err("No readable Meta (CNMT) DNCA found in NX snapshot".to_string())
+    }
+
+    fn find_snapshot_by_identity(&self, identity: &[u8; 32]) -> Option<usize> {
+        self.snapshots.iter().position(|s| &s.identity == identity)
+    }
+
+    fn find_content_file_in_snapshot(&self, snap: &NxSnapshotInfo, id: &[u8; 16]) -> Option<usize> {
+        let hex = hex_lower(id);
+        let nca_map = self.snapshot_nca_map(snap.root_directory);
+        nca_map
+            .get(&format!("{hex}.nca"))
+            .or_else(|| nca_map.get(&format!("{hex}.cnmt.nca")))
+            .copied()
+    }
+
+    fn resolve_program_nca_for_snapshot(&self, start_si: usize) -> Result<(usize, usize), String> {
+        let mut cur_si = start_si;
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(cur_si) {
+                return Err("Cycle while resolving native NX program NCA".to_string());
+            }
+            let snap = &self.snapshots[cur_si];
+            let cnmt = self.read_snapshot_cnmt(snap)?;
+            if let Some(rec) = cnmt
+                .contents
+                .iter()
+                .find(|r| r.content_type == ContentType::Program)
+            {
+                if let Some(fi) = self.find_content_file_in_snapshot(snap, &rec.content_id) {
+                    return Ok((cur_si, fi));
+                }
+                for (osi, osnap) in self.snapshots.iter().enumerate() {
+                    if osnap.application_index == snap.application_index
+                        && let Some(fi) = self.find_content_file_in_snapshot(osnap, &rec.content_id)
+                    {
+                        return Ok((osi, fi));
+                    }
+                }
+                return Err(format!(
+                    "Program DNCA {}.nca not found in NX snapshot {cur_si}",
+                    hex_lower(&rec.content_id)
+                ));
+            }
+            let next_si = (snap.first_dependency..snap.first_dependency + snap.dependency_count)
+                .filter_map(|di| self.dependencies.get(di as usize))
+                .find(|d| d.kind == DEP_KIND_REQUIRED_BASE)
+                .and_then(|d| self.find_snapshot_by_identity(&d.target_identity))
+                .ok_or_else(|| {
+                    format!("Native NX snapshot {cur_si} has no Program NCA or RequiredBase link")
+                })?;
+            cur_si = next_si;
+        }
+    }
+
+    fn find_bktr_base_nca_file(
+        &self,
+        active_si: usize,
+        patch_fi: usize,
+        app_idx: u32,
+        program_id: u64,
+    ) -> Result<usize, String> {
+        let active_snap = &self.snapshots[active_si];
+        // 1. Check RequiredBase dependencies first (exact base snapshot identity).
+        for di in active_snap.first_dependency
+            ..active_snap.first_dependency + active_snap.dependency_count
+        {
+            if let Some(dep) = self.dependencies.get(di as usize)
+                && dep.kind == DEP_KIND_REQUIRED_BASE
+                && let Some(base_si) = self.find_snapshot_by_identity(&dep.target_identity)
+                && let Ok((_, base_fi)) = self.resolve_program_nca_for_snapshot(base_si)
+                && base_fi != patch_fi
+            {
+                return Ok(base_fi);
+            }
+        }
+        // 2. Check the app's Base snapshot.
+        for (bsi, bsnap) in self.snapshots.iter().enumerate() {
+            if bsnap.application_index == app_idx
+                && bsnap.kind == NxSnapshotKind::Base
+                && let Ok((_, base_fi)) = self.resolve_program_nca_for_snapshot(bsi)
+                && base_fi != patch_fi
+            {
+                return Ok(base_fi);
+            }
+        }
+        // 3. Fallback: scan other non-BKTR Program DNCAs in the active snapshot itself.
+        let nca_map = self.snapshot_nca_map(active_snap.root_directory);
+        for &fi in nca_map.values() {
+            if fi == patch_fi {
+                continue;
+            }
+            let reader = NxFileReader::open(self, fi)?;
+            if let Ok(nca) = Nca::open_decrypted(reader)
+                && nca.header().content_type == NcaContentType::Program
+                && nca.header().program_id == program_id
+                && (0..4).any(|i| {
+                    nca.header().fs_headers[i]
+                        .as_ref()
+                        .is_some_and(|h| h.fs_type == FsType::RomFs)
+                        && !nca.has_bktr_patch(i)
+                })
+            {
+                return Ok(fi);
+            }
+        }
+        Err(format!(
+            "Could not find base Program DNCA for BKTR-patched program {program_id:016X}"
+        ))
+    }
+
+    fn extract_exefs_from_dnca<P: FnMut(ProgressEvent)>(
+        &self,
+        nca_fi: usize,
+        exefs_dir: &Path,
+        stage_label: &str,
+        cancelled: &AtomicBool,
+        progress: &mut P,
+    ) -> Result<(usize, u64), String> {
+        let reader = NxFileReader::open(self, nca_fi)?;
+        let mut nca = Nca::open_decrypted(reader)?;
+        let mut chosen_sec = None;
+        for i in 0..4 {
+            let is_pfs = nca.header().fs_headers[i]
+                .as_ref()
+                .is_some_and(|h| h.fs_type == FsType::PartitionFs);
+            if !is_pfs {
+                continue;
+            }
+            let pfs = nca.open_pfs0_section(i)?;
+            let is_logo_only = !pfs.entries().is_empty()
+                && pfs
+                    .entries()
+                    .iter()
+                    .all(|e| matches!(e.name.as_str(), "NintendoLogo.png" | "StartupMovie.gif"));
+            if is_logo_only {
+                continue;
+            }
+            let has_main = pfs
+                .entries()
+                .iter()
+                .any(|e| e.name == "main" || e.name == "main.npdm");
+            if has_main {
+                chosen_sec = Some(i);
+                break;
+            }
+            if chosen_sec.is_none() {
+                chosen_sec = Some(i);
+            }
+        }
+        let Some(sec_idx) = chosen_sec else {
+            return Ok((0, 0));
+        };
+        let mut pfs = nca.open_pfs0_section(sec_idx)?;
+        fs::create_dir_all(exefs_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", exefs_dir.display()))?;
+        let entries: Vec<_> = pfs.entries().to_vec();
+        let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+        let mut done_bytes = 0u64;
+        let mut done_files = 0usize;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut last_progress = Instant::now();
+        for (idx, entry) in entries.iter().enumerate() {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("Extraction cancelled.".to_string());
+            }
+            checked_name(&entry.name)?;
+            let dest = exefs_dir.join(&entry.name);
+            let mut sub = pfs.open_index(idx)?;
+            let out_file = File::create(&dest)
+                .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+            let mut writer = BufWriter::new(out_file);
+            loop {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err("Extraction cancelled.".to_string());
+                }
+                let n = sub
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed to read ExeFS {}: {e}", entry.name))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+                done_bytes = done_bytes.saturating_add(n as u64);
+                if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                    progress(ProgressEvent::bytes(
+                        stage_label,
+                        done_bytes,
+                        total_bytes.max(done_bytes),
+                        entry.name.clone(),
+                    ));
+                    last_progress = Instant::now();
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+            done_files += 1;
+        }
+        Ok((done_files, done_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_romfs_from_dnca<P: FnMut(ProgressEvent)>(
+        &self,
+        active_si: usize,
+        nca_fi: usize,
+        app_idx: u32,
+        romfs_dir: &Path,
+        stage_label: &str,
+        cancelled: &AtomicBool,
+        progress: &mut P,
+    ) -> Result<(usize, u64), String> {
+        let reader = NxFileReader::open(self, nca_fi)?;
+        let mut active_nca = Nca::open_decrypted(reader)?;
+        let romfs_idx = (0..4).find(|&i| {
+            active_nca.header().fs_headers[i]
+                .as_ref()
+                .is_some_and(|h| h.fs_type == FsType::RomFs)
+        });
+        let Some(sec_idx) = romfs_idx else {
+            return Ok((0, 0));
+        };
+        if active_nca.has_bktr_patch(sec_idx) {
+            let program_id = active_nca.header().program_id;
+            let base_fi = self.find_bktr_base_nca_file(active_si, nca_fi, app_idx, program_id)?;
+            let base_reader = NxFileReader::open(self, base_fi)?;
+            let mut base_nca = Nca::open_decrypted(base_reader)?;
+            let base_sec_idx = (0..4)
+                .find(|&i| {
+                    base_nca.header().fs_headers[i]
+                        .as_ref()
+                        .is_some_and(|h| h.fs_type == FsType::RomFs)
+                })
+                .ok_or_else(|| "Base Program DNCA has no RomFS section".to_string())?;
+            let mut romfs = active_nca.open_decrypted_patched_romfs_section(
+                sec_idx,
+                &mut base_nca,
+                base_sec_idx,
+            )?;
+            romfs.extract_all_with_callback(
+                romfs_dir,
+                stage_label,
+                cancelled,
+                progress,
+                &mut |_, _, _, _| {},
+            )
+        } else {
+            let mut romfs = active_nca.open_romfs_section(sec_idx)?;
+            romfs.extract_all_with_callback(
+                romfs_dir,
+                stage_label,
+                cancelled,
+                progress,
+                &mut |_, _, _, _| {},
+            )
+        }
+    }
+
+    fn extract_native_dnca_app<L: FnMut(String), P: FnMut(ProgressEvent)>(
+        &self,
+        app_idx: u32,
+        app_root: &Path,
+        cancelled: &AtomicBool,
+        log: &mut L,
+        progress: &mut P,
+    ) -> Result<(usize, u64), String> {
+        let mut total_files = 0usize;
+        let mut total_bytes = 0u64;
+        let app = &self.applications[app_idx as usize];
+        let app_snaps: Vec<usize> = (app.first_snapshot..app.first_snapshot + app.snapshot_count)
+            .map(|si| si as usize)
+            .filter(|&si| !self.snapshots[si].is_tree)
+            .collect();
+
+        let mut program_indices: Vec<Option<u32>> = if app.program_count > 0 {
+            (app.first_program..app.first_program + app.program_count)
+                .map(Some)
+                .collect()
+        } else {
+            vec![]
+        };
+        if program_indices.is_empty()
+            && app_snaps
+                .iter()
+                .any(|&si| self.snapshots[si].kind != NxSnapshotKind::Dlc)
+        {
+            program_indices.push(None);
+        }
+        let multi_prog = program_indices.len() > 1;
+        for (p_pos, prog_idx_opt) in program_indices.iter().enumerate() {
+            let chosen_si = app_snaps
+                .iter()
+                .copied()
+                .filter(|&si| {
+                    let s = &self.snapshots[si];
+                    s.program_index == *prog_idx_opt && s.kind != NxSnapshotKind::Dlc
+                })
+                .max_by_key(|&si| {
+                    let s = &self.snapshots[si];
+                    (s.numeric_version, s.kind.is_update(), si)
+                });
+            let Some(active_si) = chosen_si else {
+                continue;
+            };
+            let active_snap = &self.snapshots[active_si];
+            let prog_root = if multi_prog && p_pos > 0 {
+                app_root.join("programs").join(p_pos.to_string())
+            } else {
+                app_root.to_path_buf()
+            };
+            let dv = active_snap
+                .display_version
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            log(format!(
+                "  Extracting {} v{}{dv} (native DNCA) -> {}",
+                active_snap.kind.label(),
+                active_snap.numeric_version,
+                prog_root.display()
+            ));
+
+            let (nca_si, nca_fi) = self.resolve_program_nca_for_snapshot(active_si)?;
+            let (ef, eb) = self.extract_exefs_from_dnca(
+                nca_fi,
+                &prog_root.join("exefs"),
+                "Extracting ExeFS…",
+                cancelled,
+                progress,
+            )?;
+            log(format!("    ExeFS: {ef} files ({})", format_size(eb)));
+            total_files += ef;
+            total_bytes = total_bytes.saturating_add(eb);
+
+            let (rf, rb) = self.extract_romfs_from_dnca(
+                nca_si,
+                nca_fi,
+                app_idx,
+                &prog_root.join("romfs"),
+                "Extracting RomFS…",
+                cancelled,
+                progress,
+            )?;
+            log(format!("    RomFS: {rf} files ({})", format_size(rb)));
+            total_files += rf;
+            total_bytes = total_bytes.saturating_add(rb);
+        }
+
+        // Extract DLC snapshots (newest version per DLC title ID).
+        let mut dlc_by_id: std::collections::BTreeMap<u64, usize> =
+            std::collections::BTreeMap::new();
+        for &si in &app_snaps {
+            let s = &self.snapshots[si];
+            if s.kind != NxSnapshotKind::Dlc {
+                continue;
+            }
+            let Ok(cnmt) = self.read_snapshot_cnmt(s) else {
+                continue;
+            };
+            let tid = cnmt.title_id;
+            match dlc_by_id.get(&tid) {
+                Some(&prev_si) if self.snapshots[prev_si].numeric_version > s.numeric_version => {}
+                _ => {
+                    dlc_by_id.insert(tid, si);
+                }
+            }
+        }
+        for (dlc_tid, si) in dlc_by_id {
+            let snap = &self.snapshots[si];
+            let cnmt = self.read_snapshot_cnmt(snap)?;
+            let data_ids: Vec<[u8; 16]> = cnmt
+                .contents
+                .iter()
+                .filter(|r| r.content_type == ContentType::Data)
+                .map(|r| r.content_id)
+                .collect();
+            if data_ids.is_empty() {
+                log(format!(
+                    "  DLC {dlc_tid:016X}: entitlement-only (no data NCA)"
+                ));
+                continue;
+            }
+            let multi_data = data_ids.len() > 1;
+            for (ci, cid) in data_ids.iter().enumerate() {
+                let Some(fi) = self.find_content_file_in_snapshot(snap, cid) else {
+                    log(format!(
+                        "  DLC {dlc_tid:016X}: missing data NCA {}.nca",
+                        hex_lower(cid)
+                    ));
+                    continue;
+                };
+                let dest = if multi_data {
+                    app_root
+                        .join("DLC")
+                        .join(format!("{dlc_tid:016X}"))
+                        .join(format!("content-{ci}"))
+                        .join("romfs")
+                } else {
+                    app_root
+                        .join("DLC")
+                        .join(format!("{dlc_tid:016X}"))
+                        .join("romfs")
+                };
+                let (df, db) = self.extract_romfs_from_dnca(
+                    si,
+                    fi,
+                    app_idx,
+                    &dest,
+                    "Extracting DLC…",
+                    cancelled,
+                    progress,
+                )?;
+                log(format!(
+                    "  DLC {dlc_tid:016X}: {df} files ({})",
+                    format_size(db)
+                ));
+                total_files += df;
+                total_bytes = total_bytes.saturating_add(db);
+            }
+        }
+
+        Ok((total_files, total_bytes))
     }
 
     fn dir_name(&self, entry: &EntryRecord) -> &str {
@@ -1828,6 +2441,7 @@ fn parse_manifest(buf: &[u8], blocks: &[BlockRecord]) -> Result<ParsedManifest, 
             logical_size,
             first_block_ref,
             block_count,
+            chunk_size_log2: chunk_log2,
             content_sha256,
         });
     }
@@ -1905,6 +2519,7 @@ struct ParsedCatalog {
     applications: Vec<NxApplicationInfo>,
     programs: Vec<NxProgramInfo>,
     snapshots: Vec<NxSnapshotInfo>,
+    dependencies: Vec<NxDependencyInfo>,
     source_resources: Vec<NxSourceResourceInfo>,
     extra_files_root: Option<u32>,
 }
@@ -2151,6 +2766,7 @@ fn parse_catalog(
     }
 
     // Parse Dependencies.
+    let mut dependencies = Vec::with_capacity(dep_count);
     for i in 0..dep_count {
         let at = dep_off as usize + i * DEPENDENCY_SIZE;
         let kind = buf[at];
@@ -2172,6 +2788,10 @@ fn parse_catalog(
                 "NX dependency {i} has zero target_snapshot_identity"
             ));
         }
+        dependencies.push(NxDependencyInfo {
+            kind,
+            target_identity,
+        });
     }
 
     // Parse Applications (temporary raw ranges kept for validation).
@@ -2615,6 +3235,8 @@ fn parse_catalog(
                 logical_size,
                 display_version,
                 content_id,
+                first_dependency: first_dep,
+                dependency_count: dep_cnt,
                 identity,
                 build_id,
                 required_firmware: None,
@@ -3040,6 +3662,7 @@ fn parse_catalog(
         applications,
         programs,
         snapshots,
+        dependencies,
         source_resources,
         extra_files_root,
     })
@@ -3438,12 +4061,6 @@ where
     progress(ProgressEvent::indeterminate("Reading NX archive…"));
 
     let archive = NxArchive::open(archive_path)?;
-    if archive.has_native_snapshots() && !archive.has_tree_snapshots() {
-        return Err(
-            "This .nx archive contains native decrypted NCA (DNCA) snapshots, not extracted exefs/romfs trees. Unpacking native DNCA .nx snapshots into RomFS/ExeFS is not supported yet; run `nxtract-cli inspect` to view its contents."
-                .to_string(),
-        );
-    }
 
     let (ver_major, ver_minor) = archive.version();
     log(format!(
@@ -3463,20 +4080,51 @@ where
         ));
     }
 
-    let dests = archive.snapshot_destinations(out_dir);
-    let mut extractable: Vec<usize> = Vec::new();
-    let mut skipped_native = 0usize;
-    for (si, snap) in archive.snapshots().iter().enumerate() {
-        if snap.is_tree || (snap.kind == NxSnapshotKind::Base && snap.file_count == 0) {
-            extractable.push(si);
-        } else {
-            skipped_native += 1;
-        }
+    let mut completed_files = 0usize;
+    let mut completed_bytes = 0u64;
+
+    // 1. Extract native decrypted NCA (DNCA) applications.
+    let multi_app = archive.applications().len() > 1;
+    let mut app_id_counts = HashMap::<u64, usize>::new();
+    for app in archive.applications() {
+        *app_id_counts.entry(app.id).or_default() += 1;
     }
-    if skipped_native > 0 {
-        log(format!(
-            "  Note: skipping {skipped_native} native decrypted NCA snapshot(s) (RomFS/ExeFS extraction for DNCA snapshots is not supported yet)."
-        ));
+    for (ai, app) in archive.applications().iter().enumerate() {
+        let has_native = (app.first_snapshot..app.first_snapshot + app.snapshot_count)
+            .any(|si| !archive.snapshots()[si as usize].is_tree);
+        if !has_native {
+            continue;
+        }
+        let app_root = if !multi_app {
+            out_dir.to_path_buf()
+        } else if app_id_counts.get(&app.id).copied().unwrap_or(0) > 1 {
+            out_dir.join(format!("{:016X}_p{}", app.id, app.platform.as_u8()))
+        } else {
+            out_dir.join(format!("{:016X}", app.id))
+        };
+        let (f, b) =
+            archive.extract_native_dnca_app(ai as u32, &app_root, cancelled, log, progress)?;
+        completed_files += f;
+        completed_bytes = completed_bytes.saturating_add(b);
+    }
+
+    // 2. Extract tree snapshots (exefs/ + romfs/ + DLC).
+    let dests = archive.snapshot_destinations(out_dir);
+    let extractable: Vec<usize> = archive
+        .snapshots()
+        .iter()
+        .enumerate()
+        .filter(|(_, snap)| {
+            snap.is_tree
+                || (!archive.has_native_snapshots()
+                    && snap.kind == NxSnapshotKind::Base
+                    && snap.file_count == 0)
+        })
+        .map(|(si, _)| si)
+        .collect();
+
+    if extractable.is_empty() {
+        return Ok((completed_files, completed_bytes));
     }
 
     let total_bytes: u64 = extractable
@@ -3495,13 +4143,14 @@ where
         cancelled,
         raw_buf: Vec::new(),
         decoded_buf: Vec::new(),
-        completed_files: 0,
-        completed_bytes: 0,
-        total_bytes,
+        completed_files,
+        completed_bytes,
+        total_bytes: total_bytes.saturating_add(completed_bytes),
         last_progress: Instant::now(),
         progress,
     };
 
+    let extractable_count = extractable.len();
     let mut used_dests = BTreeSet::new();
     for (idx, si) in extractable.into_iter().enumerate() {
         if state.cancelled.load(Ordering::SeqCst) {
@@ -3530,7 +4179,7 @@ where
         log(format!(
             "  [{}/{}] {} v{}{dv} — {snap_files} files ({}) -> {}",
             idx + 1,
-            archive.snapshots().len() - skipped_native,
+            extractable_count,
             snap.kind.label(),
             snap.numeric_version,
             format_size(snap_bytes),
