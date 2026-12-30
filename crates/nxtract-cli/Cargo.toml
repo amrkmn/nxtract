@@ -9,7 +9,6 @@ repository.workspace = true
 [dependencies]
 indicatif = "0.17"
 nxtract-core = { path = "../nxtract-core" }
-sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

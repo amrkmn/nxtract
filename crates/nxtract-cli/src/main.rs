@@ -6,7 +6,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::completions::Shell;
@@ -39,9 +39,8 @@ use nxtract_core::switch::{
     ticket::{Ticket, TitleKeyStore},
     xci::Xci,
 };
-use sha2::{Digest, Sha256};
-
-const HASH_BUF_SIZE: usize = 256 * 1024;
+const VERIFY_BUF_SIZE: usize = 1024 * 1024;
+const VERIFY_PROGRESS_BATCH: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -110,7 +109,7 @@ COMMANDS:
         Check checkpoint resume status for an output folder and input list.
 
     verify <DIR_A> <DIR_B>
-        Compare two extracted directory trees (relative paths, sizes, SHA-256).
+        Compare two extracted directory trees (relative paths, sizes, byte-for-byte contents).
         Options:
             --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
             -q, --quiet           Suppress progress updates (still prints errors)
@@ -1249,22 +1248,59 @@ fn collect_tree(root: &Path, ignore_meta: bool) -> Result<BTreeMap<PathBuf, u64>
     Ok(out)
 }
 
-fn sha256_file(path: &Path, mut on_bytes: impl FnMut(u64)) -> Result<[u8; 32], String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUF_SIZE];
+fn files_equal_bytes(
+    path_a: &Path,
+    path_b: &Path,
+    buf_a: &mut [u8],
+    buf_b: &mut [u8],
+    mut on_bytes: impl FnMut(u64),
+) -> Result<bool, String> {
+    let mut file_a =
+        File::open(path_a).map_err(|e| format!("Failed to open {}: {e}", path_a.display()))?;
+    let mut file_b =
+        File::open(path_b).map_err(|e| format!("Failed to open {}: {e}", path_b.display()))?;
+
+    let mut pending = 0u64;
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        if n == 0 {
+        let mut read_a = 0usize;
+        while read_a < buf_a.len() {
+            let n = file_a
+                .read(&mut buf_a[read_a..])
+                .map_err(|e| format!("Failed to read {}: {e}", path_a.display()))?;
+            if n == 0 {
+                break;
+            }
+            read_a += n;
+        }
+        let mut read_b = 0usize;
+        while read_b < buf_b.len() {
+            let n = file_b
+                .read(&mut buf_b[read_b..])
+                .map_err(|e| format!("Failed to read {}: {e}", path_b.display()))?;
+            if n == 0 {
+                break;
+            }
+            read_b += n;
+        }
+        if read_a != read_b || buf_a[..read_a] != buf_b[..read_b] {
+            if pending > 0 {
+                on_bytes(pending);
+            }
+            return Ok(false);
+        }
+        if read_a == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
-        on_bytes(n as u64);
+        pending = pending.saturating_add((read_a as u64).saturating_mul(2));
+        if pending >= VERIFY_PROGRESS_BATCH {
+            on_bytes(pending);
+            pending = 0;
+        }
     }
-    Ok(hasher.finalize().into())
+    if pending > 0 {
+        on_bytes(pending);
+    }
+    Ok(true)
 }
 
 fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool, quiet: bool) -> Result<(), String> {
@@ -1272,17 +1308,39 @@ fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool, quiet: bool) -> Res
     let tree_a = collect_tree(dir_a, ignore_meta)?;
     let tree_b = collect_tree(dir_b, ignore_meta)?;
 
-    let mut total_hash_bytes = 0u64;
-    let mut total_to_hash = 0usize;
+    let mut mismatches = 0usize;
+    let mut to_compare: Vec<(&PathBuf, u64)> = Vec::new();
+    let mut total_compare_bytes = 0u64;
+
     for (rel, &size_a) in &tree_a {
-        if tree_b.get(rel).copied() == Some(size_a) {
-            total_to_hash += 1;
-            total_hash_bytes = total_hash_bytes.saturating_add(size_a.saturating_mul(2));
+        match tree_b.get(rel) {
+            None => {
+                eprintln!("MISSING in B: {}", rel.display());
+                mismatches += 1;
+            }
+            Some(&size_b) if size_a != size_b => {
+                eprintln!("SIZE MISMATCH: {} (A={size_a}, B={size_b})", rel.display());
+                mismatches += 1;
+            }
+            Some(_) => {
+                to_compare.push((rel, size_a));
+                total_compare_bytes = total_compare_bytes.saturating_add(size_a.saturating_mul(2));
+            }
+        }
+    }
+    for rel in tree_b.keys() {
+        if !tree_a.contains_key(rel) {
+            eprintln!("MISSING in A: {}", rel.display());
+            mismatches += 1;
         }
     }
 
-    let bar = if !quiet && io::stderr().is_terminal() && total_to_hash > 0 {
-        let pb = ProgressBar::new(total_hash_bytes.max(1));
+    // Compare largest files first so no worker gets stuck with a huge tail job.
+    to_compare.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let total_files = to_compare.len();
+
+    let bar = if !quiet && io::stderr().is_terminal() && total_files > 0 {
+        let pb = ProgressBar::new(total_compare_bytes.max(1));
         pb.set_style(
             ProgressStyle::with_template(
                 "[{elapsed_precise}] [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({percent}%) {msg}",
@@ -1304,74 +1362,105 @@ fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool, quiet: bool) -> Res
         }
     };
 
-    let mut mismatches = 0usize;
-    let mut matched_files = 0usize;
-    let mut hashed_files = 0usize;
-    let mut total_bytes = 0u64;
+    let next_idx = AtomicUsize::new(0);
+    let done_files = AtomicUsize::new(0);
+    let matched_files = AtomicUsize::new(0);
+    let mismatch_count = AtomicUsize::new(0);
+    let matched_bytes = AtomicU64::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(total_files.max(1));
 
-    for (rel, &size_a) in &tree_a {
-        match tree_b.get(rel) {
-            None => {
-                print_err(format!("MISSING in B: {}", rel.display()));
-                mismatches += 1;
-            }
-            Some(&size_b) if size_a != size_b => {
-                print_err(format!(
-                    "SIZE MISMATCH: {} (A={size_a}, B={size_b})",
-                    rel.display()
-                ));
-                mismatches += 1;
-            }
-            Some(_) => {
-                hashed_files += 1;
-                if let Some(ref pb) = bar {
-                    let name = rel
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| rel.display().to_string());
-                    pb.set_message(format!(
-                        "Verifying ({hashed_files}/{total_to_hash}) — {name}"
-                    ));
-                }
-                let hash_a = sha256_file(&dir_a.join(rel), |n| {
-                    if let Some(ref pb) = bar {
-                        pb.inc(n);
-                    }
-                })?;
-                let hash_b = sha256_file(&dir_b.join(rel), |n| {
-                    if let Some(ref pb) = bar {
-                        pb.inc(n);
-                    }
-                })?;
-                if hash_a != hash_b {
-                    print_err(format!("HASH MISMATCH: {}", rel.display()));
-                    mismatches += 1;
-                } else {
-                    matched_files += 1;
-                    total_bytes = total_bytes.saturating_add(size_a);
-                }
-            }
-        }
-    }
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let failed = AtomicBool::new(false);
 
-    for rel in tree_b.keys() {
-        if !tree_a.contains_key(rel) {
-            print_err(format!("MISSING in A: {}", rel.display()));
-            mismatches += 1;
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let to_compare = &to_compare;
+            let bar = &bar;
+            let next_idx = &next_idx;
+            let done_files = &done_files;
+            let matched_files = &matched_files;
+            let mismatch_count = &mismatch_count;
+            let matched_bytes = &matched_bytes;
+            let first_err = &first_err;
+            let failed = &failed;
+            scope.spawn(move || {
+                let mut buf_a = vec![0u8; VERIFY_BUF_SIZE];
+                let mut buf_b = vec![0u8; VERIFY_BUF_SIZE];
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= to_compare.len() {
+                        return;
+                    }
+                    let (rel, size) = to_compare[idx];
+                    match files_equal_bytes(
+                        &dir_a.join(rel),
+                        &dir_b.join(rel),
+                        &mut buf_a,
+                        &mut buf_b,
+                        |n| {
+                            if let Some(pb) = bar {
+                                pb.inc(n);
+                            }
+                        },
+                    ) {
+                        Ok(true) => {
+                            matched_files.fetch_add(1, Ordering::Relaxed);
+                            matched_bytes.fetch_add(size, Ordering::Relaxed);
+                        }
+                        Ok(false) => {
+                            mismatch_count.fetch_add(1, Ordering::Relaxed);
+                            print_err(format!("CONTENT MISMATCH: {}", rel.display()));
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = first_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                    let done = done_files.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(pb) = bar {
+                        let name = rel
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| rel.display().to_string());
+                        pb.set_message(format!("Verifying ({done}/{total_files}) — {name}"));
+                    }
+                }
+            });
         }
-    }
+    });
 
     if let Some(pb) = bar {
         pb.finish_and_clear();
     }
+    if let Ok(mut slot) = first_err.lock()
+        && let Some(err) = slot.take()
+    {
+        return Err(err);
+    }
+
+    mismatches += mismatch_count.load(Ordering::Relaxed);
+    let matched = matched_files.load(Ordering::Relaxed);
+    let total_bytes = matched_bytes.load(Ordering::Relaxed);
 
     if mismatches > 0 {
         return Err(format!(
-            "Verification failed: {mismatches} mismatch(es), {matched_files} file(s) matched."
+            "Verification failed: {mismatches} mismatch(es), {matched} file(s) matched."
         ));
     }
     println!(
-        "OK: {matched_files} file(s) matched ({}) in {:.2}s.",
+        "OK: {matched} file(s) matched ({}) in {:.2}s.",
         format_bytes(total_bytes),
         started.elapsed().as_secs_f64()
     );
