@@ -26,7 +26,16 @@ cp "target/release/nxtract-cli" AppDir/usr/bin/
 cp LICENSE AppDir/usr/share/licenses/nxtract/
 cp licenses/* AppDir/usr/share/licenses/nxtract/licenses/
 cp assets/linux/nxtract.desktop AppDir/nxtract.desktop
-cp assets/linux/nxtract.desktop AppDir/usr/share/applications/nxtract.desktop
+if [[ "${TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+  APP_VERSION="${TAG#v}"
+else
+  APP_VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+fi
+if [ -n "${APP_VERSION}" ]; then
+  sed -i '/^X-AppImage-Version=/d' AppDir/nxtract.desktop
+  printf 'X-AppImage-Version=%s\n' "${APP_VERSION}" >> AppDir/nxtract.desktop
+fi
+cp AppDir/nxtract.desktop AppDir/usr/share/applications/nxtract.desktop
 cp assets/linux/nxtract.svg AppDir/nxtract.svg
 cp assets/linux/nxtract.svg AppDir/usr/share/icons/hicolor/scalable/apps/nxtract.svg
 ln -sf nxtract.svg AppDir/.DirIcon
