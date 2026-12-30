@@ -1,6 +1,6 @@
 # NXtract
 
-A pure-Rust desktop app and CLI for unpacking Nintendo Switch `.nsp`, `.nsz`, `.xci`, `.xcz`, and `.nup` files into RomFS and ExeFS — with zero external tool dependencies. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, `aarch64`).
+A pure-Rust desktop app and CLI for unpacking Nintendo Switch `.nsp`, `.nsz`, `.xci`, `.xcz`, and `.nup` files into RomFS and ExeFS, with no external tool dependencies. Built in Rust with [GPUI Kit](https://gpui-kit.com) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, `aarch64`).
 
 > This is an independent Rust rewrite inspired by [adombs/nsp-unpacker](https://github.com/adombs/nsp-unpacker). It is not affiliated with the original author.
 
@@ -12,26 +12,26 @@ Download a build from [Releases](https://github.com/amrkmn/nxtract/releases):
 - **macOS (`aarch64` / Apple Silicon):** `.tar.gz`
 - **Windows (`x86_64` & `aarch64`):** `.zip`
 
-No external `nstool` binary is required. For Switch packages (`.nsp`, `.nsz`, `.xci`, `.xcz`), supply your own `prod.keys` (auto-detected from `~/.switch/prod.keys`, emulator folders, or next to the binary). `.nup` archives require no keys at all.
+No external `nstool` binary is required. For Switch packages (`.nsp`, `.nsz`, `.xci`, `.xcz`), supply your own `prod.keys` (auto-detected from `~/.switch/prod.keys`, emulator folders, or next to the binary). `.nup` archives require no keys.
 
 ## Usage
 
 NXtract is a single desktop-first executable that includes both the GUI and a headless CLI:
 
 - **Desktop GUI:** Run `nxtract` with no arguments (or `nxtract gui`), or launch it from your desktop / file manager.
-- **CLI:** Pass a command such as `extract`, `inspect`, `detect`, `status`, or `verify` to run headless without opening a window.
+- **CLI:** Pass a command such as `extract`, `inspect`, `detect`, `status`, or `verify` to run without opening a window.
 
 ### Desktop GUI
 
-1. Check the **Keys** bar. The app detects `prod.keys` automatically, or you can set it in **Change tools**.
-2. Add your `.nsp`, `.nsz`, `.xci`, `.xcz`, or `.nup` files with **Add files**, **Paste paths**, or drag-and-drop. You can mix `.nsp`, `.nsz`, `.xci`, and `.xcz` base games, updates, and DLC together. The newest update is merged automatically via BKTR, and DLC stays separate.
+1. The app detects `prod.keys` automatically. To set it manually, click **Keys…**.
+2. Add `.nsp`, `.nsz`, `.xci`, `.xcz`, or `.nup` files with **Add files**, **Paste paths**, or drag-and-drop. `.nsp`, `.nsz`, `.xci`, and `.xcz` base games, updates, and DLC can be mixed; the newest update is merged via BKTR, and DLC stays separate.
 3. Hover any file row to see its full path.
-4. Pick a new or empty **Output folder** and click **Extract**.
-5. When done, click **Open folder** to view the files or **Copy log** to copy the log.
+4. Choose a new or empty **Output folder**, then click **Extract**.
+5. When done, use **Open folder** or **Copy log**.
 
 ### CLI
 
-The same `nxtract` binary supports headless extraction, container/asset inspection, checkpoint status checks, and directory verification without starting GPUI or requiring a display server:
+The CLI runs extraction, container/asset inspection, checkpoint status checks, and directory verification without starting GPUI or requiring a display server:
 
 ```bash
 nxtract --help
@@ -65,7 +65,7 @@ ln -sf /path/to/nxtract-linux-x86_64.AppImage ~/.local/bin/nxtract
 
 ### Resuming interrupted runs
 
-If a run is cancelled, fails, or you close the app, a `.nxtract-state.json` checkpoint (and any temporary `.ncz` working files) stays in the output folder. When you reopen the app, click **Resume** to skip finished steps or **Start new** to clear the session. Both temporary files are removed once extraction finishes.
+If a run is cancelled, fails, or you close the app, a `.nxtract-state.json` checkpoint (and any temporary `.ncz` working files) stays in the output folder. When you reopen the app, click **Resume** to skip finished steps or **Discard session** to clear the session. Both temporary files are removed once extraction finishes.
 
 ### Config location
 
@@ -92,7 +92,7 @@ Multiple base games go into `<title-id>/` folders. Extra program NCAs go under `
 Notes:
 - `.nsp` and `.xci` packages stream directly from their containers with multi-threaded RomFS extraction (zero intermediate NCA copies on disk).
 - `.nsz` and `.xcz` payloads are decompressed in pure Rust (solid and block-compressed) with bounded parallel decompression.
-- `.nup` extraction is pure Rust and requires no keys.
+- `.nup` requires no keys.
 - Updates require their matching base game. DLCs can be unpacked alone.
 
 ## Building from source

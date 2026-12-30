@@ -27,9 +27,6 @@ impl UnpackerApp {
             .gap(px(18.0))
             .px(px(32.0))
             .py(px(18.0))
-            .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
-                "Merge a base game, its updates and DLC into one folder. The newest update wins.",
-            ))
             // Progress card
             .child(
                 v_flex()

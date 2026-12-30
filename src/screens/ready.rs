@@ -38,7 +38,7 @@ impl UnpackerApp {
         } else if keys_ok {
             "Ready · prod.keys found".to_string()
         } else {
-            "Setup needed for Switch packages · prod.keys not found (.nup works without it)"
+            "prod.keys not found · required for Switch packages, not .nup"
                 .to_string()
         };
 
@@ -54,21 +54,21 @@ impl UnpackerApp {
                     .map(|mut it| it.next().is_none())
                     .unwrap_or(false);
                 if is_empty {
-                    (true, "Empty folder, ready".to_string())
+                    (true, "Empty folder".to_string())
                 } else {
                     match self.cached_resume_status(&p) {
                         ResumeStatus::Resumable => (
                             true,
-                            "Checkpoint found — will resume from where it stopped".to_string(),
+                            "Checkpoint found. Will resume from where it stopped.".to_string(),
                         ),
                         ResumeStatus::DifferentInputs => (
                             false,
-                            "Incomplete extraction for different game files — choose an empty folder"
+                            "Incomplete extraction for other game files. Choose an empty folder."
                                 .to_string(),
                         ),
                         ResumeStatus::None => (
                             false,
-                            "Folder is not empty — choose an empty folder".to_string(),
+                            "Folder is not empty. Choose an empty folder.".to_string(),
                         ),
                     }
                 }
@@ -89,7 +89,7 @@ impl UnpackerApp {
         let files_summary = if entries.is_empty() {
             "Add Switch package files (base, updates, DLC)".to_string()
         } else if batch_kind == InputBatchKind::Mixed {
-            "Cannot mix NUP archives with standard Switch packages in one run — remove one type to continue"
+            "Cannot mix .nup archives with Switch packages in one run. Remove one type."
                 .to_string()
         } else if is_nup_mode {
             if entries.len() == 1 {
@@ -121,7 +121,7 @@ impl UnpackerApp {
                 }
             }
             if dlc_count > 0 {
-                parts.push(format!("{dlc_count} DLC, kept in its own folder"));
+                parts.push(format!("{dlc_count} DLC, saved separately"));
             }
             if parts.is_empty() {
                 format!(
@@ -263,7 +263,7 @@ impl UnpackerApp {
         }
 
         let drop_label = if entries.is_empty() {
-            "Drop package files here, or click Add files"
+            "Drop package files here, or click to add files"
         } else {
             "Drop more package files here"
         };
@@ -291,7 +291,7 @@ impl UnpackerApp {
             .py(px(18.0))
             // Subtitle
             .child(div().text_size(px(13.0)).text_color(pal.text_muted).child(
-                "Merge a base game, its updates and DLC into one folder. The newest update wins.",
+                "Merge a base game with its newest update. DLC is saved separately.",
             ))
             // Inline CLI PATH notice bar (shown when bundled nxtract-cli is missing, outdated, or updated)
             .when(show_cli_notice, |el| {
@@ -300,7 +300,7 @@ impl UnpackerApp {
                         ICON_INFO,
                         pal.progress,
                         "Add nxtract-cli to PATH?".to_string(),
-                        "Run nxtract-cli from any terminal for headless extraction and inspection."
+                        "Run nxtract-cli from a terminal for extraction and inspection."
                             .to_string(),
                         Some("Add to PATH"),
                     ),
@@ -312,17 +312,15 @@ impl UnpackerApp {
                         ICON_INFO,
                         pal.progress,
                         format!("Update nxtract-cli to v{bundled_version}?"),
-                        format!(
-                            "Installed nxtract-cli is v{installed_version}. Update it to match this app."
-                        ),
-                        Some("Update CLI"),
+                        format!("Installed: v{installed_version}."),
+                        Some("Update"),
                     ),
                     CliPathNotice::BrokenLink { .. } => (
                         ICON_ALERT,
                         pal.warn,
                         "Repair nxtract-cli on PATH?".to_string(),
                         "The existing nxtract-cli symlink points to a missing file.".to_string(),
-                        Some("Repair"),
+                        Some("Repair link"),
                     ),
                     CliPathNotice::Installed { message } => (
                         ICON_CHECK,
@@ -489,7 +487,7 @@ impl UnpackerApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.discard_resume_session(window, cx);
                                 }))
-                                .child("Start new"),
+                                .child("Discard session"),
                         )
                         .child(
                             div()
@@ -814,7 +812,7 @@ impl UnpackerApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_tools_dialog(window, cx);
                             }))
-                            .child("Change tools"),
+                            .child("Keys…"),
                     ),
             )
             // Log

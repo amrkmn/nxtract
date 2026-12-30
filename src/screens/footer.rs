@@ -39,7 +39,7 @@ impl UnpackerApp {
                 } else if batch_kind == InputBatchKind::NupOnly {
                     "NUP archive extraction · no prod.keys required".to_string()
                 } else if batch_kind == InputBatchKind::Mixed {
-                    "Mixed .nup and Switch package files — extract them in separate runs"
+                    "Cannot mix .nup and Switch package files. Extract them separately."
                         .to_string()
                 } else {
                     "Newest update merged with base · DLC saved separately".to_string()
@@ -192,25 +192,16 @@ impl UnpackerApp {
                     .pt(px(14.0))
                     .pb(px(8.0))
                     .child(
-                        v_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(pal.text)
-                                    .child(format!(
-                                        "Finished in {}",
-                                        format_duration_secs(self.elapsed_secs)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_muted)
-                                    .child("All requested RomFS and ExeFS files are ready"),
-                            ),
+                            .text_size(px(14.0))
+                            .font_semibold()
+                            .text_color(pal.text)
+                            .child(format!(
+                                "Finished in {}",
+                                format_duration_secs(self.elapsed_secs)
+                            )),
                     )
                     .child(
                         div()
@@ -335,7 +326,7 @@ impl UnpackerApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_tools_dialog(window, cx);
                             }))
-                            .child("Change tools"),
+                            .child("Keys…"),
                     )
                     .child(
                         div()
@@ -395,7 +386,7 @@ impl UnpackerApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_credits(window, cx);
                             }))
-                            .child("Credits and licenses"),
+                            .child("Credits & licenses"),
                     ),
             )
     }

@@ -206,7 +206,7 @@ impl UnpackerApp {
                             .child(icon_svg(ICON_INFO, 14.0, pal.text_muted))
                             .child(
                                 div().text_size(px(12.0)).text_color(pal.text_muted).child(
-                                    "Temporary working files were cleaned up automatically.",
+                                    "Temporary working files were removed.",
                                 ),
                             ),
                     ),

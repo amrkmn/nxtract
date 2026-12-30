@@ -54,7 +54,7 @@ impl UnpackerApp {
     pub(crate) fn open_paste_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paste_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Paste package paths here, one per line (quoted paths are accepted)")
+                .placeholder("One path per line (quoted paths accepted)")
         });
         let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
@@ -90,7 +90,7 @@ impl UnpackerApp {
                         )
                         .child(
                             clickable_button("paste-ok", false)
-                                .label("Add")
+                                .label("Add files")
                                 .primary()
                                 .on_click(move |_, window, cx| {
                                     let raw = paste_for_btn.read(cx).value().to_string();
