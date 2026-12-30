@@ -155,6 +155,7 @@ impl UnpackerApp {
                 NspKind::Update if entry.is_skipped_update => ("Older, skipped".to_string(), false),
                 NspKind::Update => ("Applied on base".to_string(), false),
                 NspKind::Dlc => ("Saved separately".to_string(), false),
+                NspKind::Nup if entry.is_inspecting => ("Reading…".to_string(), false),
                 NspKind::Nup => {
                     let lbl = match entry.nup_package_count {
                         Some(1) => "1 package · direct".to_string(),
@@ -163,6 +164,7 @@ impl UnpackerApp {
                     };
                     (lbl, true)
                 }
+                NspKind::Nx if entry.is_inspecting => ("Reading…".to_string(), false),
                 NspKind::Nx => {
                     let lbl = match entry.nup_package_count {
                         Some(1) => "1 snapshot · direct".to_string(),

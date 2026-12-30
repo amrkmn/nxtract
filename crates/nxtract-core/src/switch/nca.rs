@@ -364,23 +364,26 @@ impl FsHeader {
         let patch = &raw[0x100..0x140];
         let relocation_magic: [u8; 4] = patch[0x10..0x14].try_into().unwrap();
         let subsection_magic: [u8; 4] = patch[0x30..0x34].try_into().unwrap();
-        let bktr_info =
-            if encryption_type == EncryptionType::AesCtrEx || &relocation_magic == b"BKTR" {
-                let relocation_offset = u64::from_le_bytes(patch[0x00..0x08].try_into().unwrap());
-                let relocation_size = u64::from_le_bytes(patch[0x08..0x10].try_into().unwrap());
-                let subsection_offset = u64::from_le_bytes(patch[0x20..0x28].try_into().unwrap());
-                let subsection_size = u64::from_le_bytes(patch[0x28..0x30].try_into().unwrap());
-                Some(BktrPatchInfo {
-                    relocation_offset,
-                    relocation_size,
-                    relocation_magic,
-                    subsection_offset,
-                    subsection_size,
-                    subsection_magic,
-                })
-            } else {
-                None
-            };
+        let bktr_info = if encryption_type == EncryptionType::AesCtrEx
+            || (encryption_type == EncryptionType::None
+                && fs_type == FsType::RomFs
+                && &relocation_magic == b"BKTR")
+        {
+            let relocation_offset = u64::from_le_bytes(patch[0x00..0x08].try_into().unwrap());
+            let relocation_size = u64::from_le_bytes(patch[0x08..0x10].try_into().unwrap());
+            let subsection_offset = u64::from_le_bytes(patch[0x20..0x28].try_into().unwrap());
+            let subsection_size = u64::from_le_bytes(patch[0x28..0x30].try_into().unwrap());
+            Some(BktrPatchInfo {
+                relocation_offset,
+                relocation_size,
+                relocation_magic,
+                subsection_offset,
+                subsection_size,
+                subsection_magic,
+            })
+        } else {
+            None
+        };
 
         let ctr_u64 = u64::from_le_bytes(raw[0x140..0x148].try_into().unwrap());
         let section_ctr = ctr_u64.to_be_bytes();
@@ -766,7 +769,7 @@ impl<R: Read + Seek> Nca<R> {
             .ok_or_else(|| format!("Patch NCA section {patch_idx} IVFC has no data level"))?;
         let bktr = fs_hdr
             .bktr_info
-            .filter(|b| &b.relocation_magic == b"BKTR" && b.relocation_size > 0)
+            .filter(BktrPatchInfo::is_valid)
             .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
         if bktr.relocation_size > MAX_HASH_TABLE_SIZE {
             return Err("BKTR relocation table exceeds maximum allowed size".to_string());
@@ -1661,7 +1664,7 @@ impl<R: Read + Seek> Nca<R> {
             .ok_or_else(|| format!("Patch NCA section {patch_idx} has no FsHeader"))?;
         let bktr = fs_hdr
             .bktr_info
-            .filter(|b| &b.relocation_magic == b"BKTR" && b.relocation_size > 0)
+            .filter(BktrPatchInfo::is_valid)
             .ok_or_else(|| format!("Patch NCA section {patch_idx} has invalid BKTR patch_info"))?;
         if bktr.relocation_size > MAX_HASH_TABLE_SIZE || bktr.subsection_size > MAX_HASH_TABLE_SIZE
         {
@@ -1891,5 +1894,46 @@ mod tests {
             .read_to_end(&mut data)
             .unwrap();
         assert_eq!(data, romfs_payload);
+    }
+
+    #[test]
+    fn fs_header_bktr_fallback_only_for_plaintext_romfs() {
+        let mut raw = [0u8; 0x200];
+        raw[0x00..0x02].copy_from_slice(&2u16.to_le_bytes());
+        raw[0x03] = 1; // HashType::None
+        raw[0x110..0x114].copy_from_slice(b"BKTR"); // relocation_magic
+        raw[0x108..0x110].copy_from_slice(&0x40u64.to_le_bytes()); // relocation_size
+
+        // Plaintext RomFS (DNCA BKTR) populates bktr_info even without subsection magic.
+        raw[0x02] = 0; // RomFs
+        raw[0x04] = 1; // EncryptionType::None
+        let plain_romfs = FsHeader::parse(&raw).unwrap();
+        let bktr = plain_romfs.bktr_info.expect("plaintext RomFS BKTR");
+        assert_eq!(&bktr.relocation_magic, b"BKTR");
+        assert!(
+            !bktr.is_valid(),
+            "missing subsection magic must fail is_valid"
+        );
+
+        // Plaintext PartitionFs with stray "BKTR" bytes must not populate bktr_info.
+        raw[0x02] = 1; // PartitionFs
+        raw[0x04] = 1; // EncryptionType::None
+        let plain_pfs = FsHeader::parse(&raw).unwrap();
+        assert!(plain_pfs.bktr_info.is_none());
+
+        // Standard AesCtr RomFS with stray "BKTR" bytes must not populate bktr_info.
+        raw[0x02] = 0; // RomFs
+        raw[0x04] = 3; // EncryptionType::AesCtr
+        let ctr_romfs = FsHeader::parse(&raw).unwrap();
+        assert!(ctr_romfs.bktr_info.is_none());
+
+        // AesCtrEx populates bktr_info and requires both magics for is_valid().
+        raw[0x04] = 4; // EncryptionType::AesCtrEx
+        let ctrex_missing_sub = FsHeader::parse(&raw).unwrap();
+        assert!(!ctrex_missing_sub.bktr_info.unwrap().is_valid());
+
+        raw[0x130..0x134].copy_from_slice(b"BKTR"); // subsection_magic
+        let ctrex_valid = FsHeader::parse(&raw).unwrap();
+        assert!(ctrex_valid.bktr_info.unwrap().is_valid());
     }
 }

@@ -95,6 +95,7 @@ const EMPTY_SHA256: [u8; 32] = [
     0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8, 0x99, 0x6F, 0xB9, 0x24,
     0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C, 0xA4, 0x95, 0x99, 0x1B, 0x78, 0x52, 0xB8, 0x55,
 ];
+const IO_BUF_SIZE: usize = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 // Castagnoli CRC-32C slicing-by-8 tables (polynomial 0x82f63b78).
@@ -469,6 +470,52 @@ fn check_zero_gap(file: &mut File, start: u64, end: u64, label: &str) -> Result<
     Ok(())
 }
 
+fn check_zero_gap_hashed(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    label: &str,
+    hasher: &mut Sha256,
+) -> Result<(), String> {
+    if end < start {
+        return Err(format!("Negative padding gap before {label}"));
+    }
+    if end == start {
+        return Ok(());
+    }
+    let mut buf = [0u8; 4096];
+    let mut pos = start;
+    while pos < end {
+        let take = ((end - pos) as usize).min(buf.len());
+        read_exact_at(file, pos, &mut buf[..take])?;
+        hasher.update(&buf[..take]);
+        if !all_zero(&buf[..take]) {
+            return Err(format!("Non-zero alignment padding before {label}"));
+        }
+        pos += take as u64;
+    }
+    Ok(())
+}
+
+fn hash_file_range(
+    file: &mut File,
+    start: u64,
+    len: u64,
+    hasher: &mut Sha256,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; IO_BUF_SIZE];
+    let mut remaining = len;
+    let mut pos = start;
+    while remaining > 0 {
+        let take = remaining.min(buf.len() as u64) as usize;
+        read_exact_at(file, pos, &mut buf[..take])?;
+        hasher.update(&buf[..take]);
+        pos += take as u64;
+        remaining -= take as u64;
+    }
+    Ok(())
+}
+
 fn check_zero_slice(buf: &[u8], start: u64, end: u64, label: &str) -> Result<(), String> {
     if end < start {
         return Err(format!("Negative padding gap before {label}"));
@@ -761,15 +808,6 @@ fn decode_zstd_block_with_ctx(
     Ok(())
 }
 
-fn decode_zstd_block(
-    frame: &[u8],
-    expected_logical_size: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let mut dctx = zstd::zstd_safe::DCtx::create();
-    decode_zstd_block_with_ctx(&mut dctx, frame, expected_logical_size, out)
-}
-
 /// Random-access `Read + Seek` view over a logical file inside an `NxArchive`,
 /// verifying per-block CRC-32C slices on cache misses.
 struct NxFileReader<'a> {
@@ -931,12 +969,19 @@ struct PartitionLogState {
     verbose_files: bool,
 }
 
+struct ArchiveProgress {
+    completed_bytes: u64,
+    total_bytes: u64,
+    last_progress: Instant,
+}
+
 struct ExtractState<'a, L: FnMut(String), P: FnMut(ProgressEvent)> {
     src: &'a mut File,
     verify_hashes: bool,
     cancelled: &'a AtomicBool,
     raw_buf: Vec<u8>,
     decoded_buf: Vec<u8>,
+    dctx: zstd::zstd_safe::DCtx<'static>,
     completed_files: usize,
     completed_bytes: u64,
     total_bytes: u64,
@@ -1185,7 +1230,7 @@ impl NxArchive {
             return Err("NX tail extends past end of file".to_string());
         }
 
-        // Read and verify Catalog SHA-256.
+        // Read and verify Catalog SHA-256 (<= 16 MiB).
         let mut catalog_bytes = vec![0u8; header.catalog_size as usize];
         read_exact_at(file, header.catalog_offset, &mut catalog_bytes)?;
         let cat_hash: [u8; 32] = Sha256::digest(&catalog_bytes).into();
@@ -1193,48 +1238,24 @@ impl NxArchive {
             return Err("NX catalog SHA-256 mismatch".to_string());
         }
 
-        // Read and verify Media region (if present).
+        // Parse Media header & record table directly from disk (avoids buffering up to 4 GiB of payloads).
         let media = if has_media {
-            let mut media_bytes = vec![0u8; header.media_size as usize];
-            read_exact_at(file, header.media_offset, &mut media_bytes)?;
-            parse_media(&media_bytes)?
+            parse_media_from_file(file, header.media_offset, header.media_size)?
         } else {
             Vec::new()
         };
 
-        // Read and verify Manifest SHA-256.
-        let manifest_len = usize::try_from(header.manifest_size)
-            .map_err(|_| "NX manifest too large for memory")?;
-        let mut manifest_bytes = vec![0u8; manifest_len];
-        read_exact_at(file, header.manifest_offset, &mut manifest_bytes)?;
-        let man_hash: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-        if man_hash != header.manifest_sha256 {
-            return Err("NX manifest SHA-256 mismatch".to_string());
-        }
-
-        // Read and verify Hot Block Index + Integrity Table SHA-256.
+        // Stream-hash and parse Hot Block Index + Integrity Table without duplicating raw buffers.
         let (blocks, integrity) = if has_blocks {
-            let idx_len = usize::try_from(header.block_count * BLOCK_SIZE as u64)
-                .map_err(|_| "NX block index too large for memory")?;
-            let int_len = usize::try_from(header.integrity_size)
-                .map_err(|_| "NX integrity table too large for memory")?;
-            let mut idx_bytes = vec![0u8; idx_len];
-            read_exact_at(file, header.block_index_offset, &mut idx_bytes)?;
-            let mut int_bytes = vec![0u8; int_len];
-            read_exact_at(file, header.integrity_offset, &mut int_bytes)?;
-            let mut hasher = Sha256::new();
-            hasher.update(&idx_bytes);
-            hasher.update(&int_bytes);
-            let idx_hash: [u8; 32] = hasher.finalize().into();
-            if idx_hash != header.index_sha256 {
-                return Err("NX index_sha256 mismatch".to_string());
-            }
-            parse_blocks_and_integrity(
-                &idx_bytes,
-                &int_bytes,
+            read_blocks_and_integrity(
+                file,
+                header.block_index_offset,
                 header.block_count as usize,
+                header.integrity_offset,
+                header.integrity_size,
                 header.data_offset,
                 data_end,
+                &header.index_sha256,
             )?
         } else {
             if header.index_sha256 != EMPTY_SHA256 {
@@ -1246,11 +1267,16 @@ impl NxArchive {
             (Vec::new(), Vec::new())
         };
 
-        // Parse Manifest.
-        let (directories, files, entries, block_refs, path_pool) =
-            parse_manifest(&manifest_bytes, &blocks)?;
+        // Stream-hash and parse Manifest directly from disk (avoids buffering full manifest + copying path pool).
+        let (directories, files, entries, block_refs, path_pool) = read_and_parse_manifest(
+            file,
+            header.manifest_offset,
+            header.manifest_size,
+            &header.manifest_sha256,
+            &blocks,
+        )?;
 
-        // Parse and cross-validate Catalog + Extensions.
+        // Parse and cross-validate Catalog + Extensions, then release catalog buffer early.
         let mut parsed = parse_catalog(
             &catalog_bytes,
             &header,
@@ -1260,6 +1286,7 @@ impl NxArchive {
             &entries,
             &path_pool,
         )?;
+        drop(catalog_bytes);
 
         // Validate snapshot trees, source resources, extra files, and canonical identities.
         validate_trees_and_identities(&mut parsed, &directories, &files, &entries, &path_pool)?;
@@ -1284,11 +1311,14 @@ impl NxArchive {
             integrity,
         };
 
-        // Refine snapshot classification: only snapshots with a readable Meta (CNMT) DNCA
-        // are native DNCA snapshots; all others extract as file trees.
+        // Refine snapshot classification: snapshots with a readable Meta (CNMT) DNCA remain
+        // native DNCA snapshots; snapshots with no Meta DNCA are tree snapshots; corrupt DNCAs
+        // or block/CRC errors surface immediately instead of silently falling back.
         for si in 0..archive.snapshots.len() {
             if !archive.snapshots[si].is_tree
-                && archive.read_snapshot_cnmt(&archive.snapshots[si]).is_err()
+                && archive
+                    .probe_snapshot_cnmt(&archive.snapshots[si])?
+                    .is_none()
             {
                 archive.snapshots[si].is_tree = true;
             }
@@ -1361,23 +1391,12 @@ impl NxArchive {
             }
         }
 
-        // Verify every physical block (including orphan blocks).
+        // Verify every logical file SHA-256 and each referenced block's slice CRCs in a single pass.
         let mut raw_buf = Vec::new();
         let mut decoded_buf = Vec::new();
-        for (bi, blk) in self.blocks.iter().enumerate() {
-            raw_buf.resize(blk.stored_size as usize, 0);
-            read_exact_at(&mut file, blk.data_offset, &mut raw_buf)?;
-            let logical = match blk.codec {
-                NxCodec::Raw => &raw_buf[..],
-                NxCodec::Zstd => {
-                    decode_zstd_block(&raw_buf, blk.logical_size as usize, &mut decoded_buf)?;
-                    &decoded_buf[..]
-                }
-            };
-            verify_block_slice_crcs(logical, &self.integrity, blk.first_check, bi)?;
-        }
+        let mut dctx = zstd::zstd_safe::DCtx::create();
+        let mut verified_blocks = vec![false; self.blocks.len()];
 
-        // Verify every logical file SHA-256.
         for (fi, f) in self.files.iter().enumerate() {
             let mut hasher = Sha256::new();
             let mut remaining = f.logical_size;
@@ -1389,10 +1408,19 @@ impl NxArchive {
                 let logical = match blk.codec {
                     NxCodec::Raw => &raw_buf[..],
                     NxCodec::Zstd => {
-                        decode_zstd_block(&raw_buf, blk.logical_size as usize, &mut decoded_buf)?;
+                        decode_zstd_block_with_ctx(
+                            &mut dctx,
+                            &raw_buf,
+                            blk.logical_size as usize,
+                            &mut decoded_buf,
+                        )?;
                         &decoded_buf[..]
                     }
                 };
+                if !verified_blocks[block_id] {
+                    verify_block_slice_crcs(logical, &self.integrity, blk.first_check, block_id)?;
+                    verified_blocks[block_id] = true;
+                }
                 if logical.len() as u64 > remaining {
                     return Err(format!("File {fi} block exceeds declared logical_size"));
                 }
@@ -1406,6 +1434,28 @@ impl NxArchive {
             if got != f.content_sha256 {
                 return Err(format!("NX file {fi} SHA-256 mismatch"));
             }
+        }
+
+        // Verify any remaining unreferenced (orphan) physical blocks.
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if verified_blocks[bi] {
+                continue;
+            }
+            raw_buf.resize(blk.stored_size as usize, 0);
+            read_exact_at(&mut file, blk.data_offset, &mut raw_buf)?;
+            let logical = match blk.codec {
+                NxCodec::Raw => &raw_buf[..],
+                NxCodec::Zstd => {
+                    decode_zstd_block_with_ctx(
+                        &mut dctx,
+                        &raw_buf,
+                        blk.logical_size as usize,
+                        &mut decoded_buf,
+                    )?;
+                    &decoded_buf[..]
+                }
+            };
+            verify_block_slice_crcs(logical, &self.integrity, blk.first_check, bi)?;
         }
 
         Ok(())
@@ -1509,29 +1559,64 @@ impl NxArchive {
         map
     }
 
-    fn read_snapshot_cnmt(&self, snap: &NxSnapshotInfo) -> Result<Cnmt, String> {
+    /// Probe whether `snap` contains a Meta (CNMT) DNCA.
+    ///
+    /// Returns `Ok(Some(cnmt))` for a native DNCA snapshot, `Ok(None)` when no Meta DNCA is
+    /// present (a legitimate tree snapshot), and `Err(_)` if a root `.nca` fails block/CRC
+    /// decoding or a `DNCA` / Meta CNMT fails validation.
+    fn probe_snapshot_cnmt(&self, snap: &NxSnapshotInfo) -> Result<Option<Cnmt>, String> {
         let nca_map = self.snapshot_nca_map(snap.root_directory);
+        let probe_file = |fi: usize| -> Result<Option<Cnmt>, String> {
+            if self.files[fi].logical_size < 0xC00 {
+                return Ok(None);
+            }
+            let mut reader = NxFileReader::open(self, fi)?;
+            let mut magic = [0u8; 4];
+            reader
+                .seek(SeekFrom::Start(0x200))
+                .and_then(|_| reader.read_exact(&mut magic))
+                .map_err(|e| format!("Failed to read NX NCA header: {e}"))?;
+            if &magic != b"DNCA" {
+                return Ok(None);
+            }
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Failed to rewind NX DNCA: {e}"))?;
+            let mut nca = Nca::open_decrypted(reader)?;
+            if nca.header().content_type == NcaContentType::Meta {
+                return nca.read_cnmt().map(Some);
+            }
+            Ok(None)
+        };
+
+        let mut checked = HashSet::new();
         if snap.content_id != [0u8; 16] {
             let hex = hex_lower(&snap.content_id);
             for candidate in [format!("{hex}.nca"), format!("{hex}.cnmt.nca")] {
                 if let Some(&fi) = nca_map.get(&candidate) {
-                    let reader = NxFileReader::open(self, fi)?;
-                    let mut nca = Nca::open_decrypted(reader)?;
-                    if nca.header().content_type == NcaContentType::Meta {
-                        return nca.read_cnmt();
+                    checked.insert(fi);
+                    if let Some(cnmt) = probe_file(fi)? {
+                        return Ok(Some(cnmt));
                     }
                 }
             }
         }
-        for &fi in nca_map.values() {
-            let reader = NxFileReader::open(self, fi)?;
-            if let Ok(mut nca) = Nca::open_decrypted(reader)
-                && nca.header().content_type == NcaContentType::Meta
-            {
-                return nca.read_cnmt();
+        let mut rest: Vec<(&String, &usize)> = nca_map
+            .iter()
+            .filter(|(_, fi)| !checked.contains(*fi))
+            .collect();
+        rest.sort_by_key(|(name, _)| *name);
+        for (_, &fi) in rest {
+            if let Some(cnmt) = probe_file(fi)? {
+                return Ok(Some(cnmt));
             }
         }
-        Err("No readable Meta (CNMT) DNCA found in NX snapshot".to_string())
+        Ok(None)
+    }
+
+    fn read_snapshot_cnmt(&self, snap: &NxSnapshotInfo) -> Result<Cnmt, String> {
+        self.probe_snapshot_cnmt(snap)?
+            .ok_or_else(|| "No readable Meta (CNMT) DNCA found in NX snapshot".to_string())
     }
 
     fn find_snapshot_by_identity(&self, identity: &[u8; 32]) -> Option<usize> {
@@ -1643,6 +1728,158 @@ impl NxArchive {
         ))
     }
 
+    fn measure_dnca_exefs_bytes(&self, nca_fi: usize) -> Result<u64, String> {
+        let reader = NxFileReader::open(self, nca_fi)?;
+        let mut nca = Nca::open_decrypted(reader)?;
+        let mut chosen_sec = None;
+        for i in 0..4 {
+            let is_pfs = nca.header().fs_headers[i]
+                .as_ref()
+                .is_some_and(|h| h.fs_type == FsType::PartitionFs);
+            if !is_pfs {
+                continue;
+            }
+            let pfs = nca.open_pfs0_section(i)?;
+            let is_logo_only = !pfs.entries().is_empty()
+                && pfs
+                    .entries()
+                    .iter()
+                    .all(|e| matches!(e.name.as_str(), "NintendoLogo.png" | "StartupMovie.gif"));
+            if is_logo_only {
+                continue;
+            }
+            let has_main = pfs
+                .entries()
+                .iter()
+                .any(|e| e.name == "main" || e.name == "main.npdm");
+            if has_main {
+                return Ok(pfs.entries().iter().map(|e| e.size).sum());
+            }
+            if chosen_sec.is_none() {
+                chosen_sec = Some(pfs.entries().iter().map(|e| e.size).sum());
+            }
+        }
+        Ok(chosen_sec.unwrap_or(0))
+    }
+
+    fn measure_dnca_romfs_bytes(
+        &self,
+        active_si: usize,
+        nca_fi: usize,
+        app_idx: u32,
+    ) -> Result<u64, String> {
+        let reader = NxFileReader::open(self, nca_fi)?;
+        let mut active_nca = Nca::open_decrypted(reader)?;
+        let romfs_idx = (0..4).find(|&i| {
+            active_nca.header().fs_headers[i]
+                .as_ref()
+                .is_some_and(|h| h.fs_type == FsType::RomFs)
+        });
+        let Some(sec_idx) = romfs_idx else {
+            return Ok(0);
+        };
+        if active_nca.has_bktr_patch(sec_idx) {
+            let program_id = active_nca.header().program_id;
+            let base_fi = self.find_bktr_base_nca_file(active_si, nca_fi, app_idx, program_id)?;
+            let base_reader = NxFileReader::open(self, base_fi)?;
+            let mut base_nca = Nca::open_decrypted(base_reader)?;
+            let base_sec_idx = (0..4)
+                .find(|&i| {
+                    base_nca.header().fs_headers[i]
+                        .as_ref()
+                        .is_some_and(|h| h.fs_type == FsType::RomFs)
+                })
+                .ok_or_else(|| "Base Program DNCA has no RomFS section".to_string())?;
+            let romfs = active_nca.open_decrypted_patched_romfs_section(
+                sec_idx,
+                &mut base_nca,
+                base_sec_idx,
+            )?;
+            Ok(romfs.total_bytes())
+        } else {
+            let romfs = active_nca.open_romfs_section(sec_idx)?;
+            Ok(romfs.total_bytes())
+        }
+    }
+
+    fn measure_native_dnca_app(&self, app_idx: u32) -> Result<u64, String> {
+        let mut total_bytes = 0u64;
+        let app = &self.applications[app_idx as usize];
+        let app_snaps: Vec<usize> = (app.first_snapshot..app.first_snapshot + app.snapshot_count)
+            .map(|si| si as usize)
+            .filter(|&si| !self.snapshots[si].is_tree)
+            .collect();
+
+        let mut program_indices: Vec<Option<u32>> = if app.program_count > 0 {
+            (app.first_program..app.first_program + app.program_count)
+                .map(Some)
+                .collect()
+        } else {
+            vec![]
+        };
+        if program_indices.is_empty()
+            && app_snaps
+                .iter()
+                .any(|&si| self.snapshots[si].kind != NxSnapshotKind::Dlc)
+        {
+            program_indices.push(None);
+        }
+        for prog_idx_opt in program_indices {
+            let chosen_si = app_snaps
+                .iter()
+                .copied()
+                .filter(|&si| {
+                    let s = &self.snapshots[si];
+                    s.program_index == prog_idx_opt && s.kind != NxSnapshotKind::Dlc
+                })
+                .max_by_key(|&si| {
+                    let s = &self.snapshots[si];
+                    (s.numeric_version, s.kind.is_update(), si)
+                });
+            let Some(active_si) = chosen_si else {
+                continue;
+            };
+            let (nca_si, nca_fi) = self.resolve_program_nca_for_snapshot(active_si)?;
+            total_bytes = total_bytes.saturating_add(self.measure_dnca_exefs_bytes(nca_fi)?);
+            total_bytes =
+                total_bytes.saturating_add(self.measure_dnca_romfs_bytes(nca_si, nca_fi, app_idx)?);
+        }
+
+        let mut dlc_by_id: std::collections::BTreeMap<u64, usize> =
+            std::collections::BTreeMap::new();
+        for &si in &app_snaps {
+            let s = &self.snapshots[si];
+            if s.kind != NxSnapshotKind::Dlc {
+                continue;
+            }
+            let Ok(cnmt) = self.read_snapshot_cnmt(s) else {
+                continue;
+            };
+            let tid = cnmt.title_id;
+            match dlc_by_id.get(&tid) {
+                Some(&prev_si) if self.snapshots[prev_si].numeric_version > s.numeric_version => {}
+                _ => {
+                    dlc_by_id.insert(tid, si);
+                }
+            }
+        }
+        for (_, si) in dlc_by_id {
+            let snap = &self.snapshots[si];
+            let cnmt = self.read_snapshot_cnmt(snap)?;
+            for rec in cnmt
+                .contents
+                .iter()
+                .filter(|r| r.content_type == ContentType::Data)
+            {
+                if let Some(fi) = self.find_content_file_in_snapshot(snap, &rec.content_id) {
+                    total_bytes =
+                        total_bytes.saturating_add(self.measure_dnca_romfs_bytes(si, fi, app_idx)?);
+                }
+            }
+        }
+        Ok(total_bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extract_exefs_from_dnca<L: FnMut(String), P: FnMut(ProgressEvent)>(
         &self,
@@ -1650,6 +1887,7 @@ impl NxArchive {
         exefs_dir: &Path,
         stage_label: &str,
         cancelled: &AtomicBool,
+        archive_progress: &mut ArchiveProgress,
         log: &mut L,
         progress: &mut P,
     ) -> Result<(usize, u64), String> {
@@ -1701,8 +1939,15 @@ impl NxArchive {
         let mut next_milestone = 10usize;
         let mut done_bytes = 0u64;
         let mut done_files = 0usize;
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut last_progress = Instant::now();
+        let mut buf = vec![0u8; IO_BUF_SIZE];
+        progress(ProgressEvent::bytes(
+            stage_label,
+            archive_progress.completed_bytes,
+            archive_progress
+                .total_bytes
+                .max(archive_progress.completed_bytes),
+            String::new(),
+        ));
         for (idx, entry) in entries.iter().enumerate() {
             if cancelled.load(Ordering::SeqCst) {
                 return Err("Extraction cancelled.".to_string());
@@ -1712,7 +1957,7 @@ impl NxArchive {
             let mut sub = pfs.open_index(idx)?;
             let out_file = File::create(&dest)
                 .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
-            let mut writer = BufWriter::new(out_file);
+            let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
             loop {
                 if cancelled.load(Ordering::SeqCst) {
                     return Err("Extraction cancelled.".to_string());
@@ -1727,14 +1972,18 @@ impl NxArchive {
                     .write_all(&buf[..n])
                     .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
                 done_bytes = done_bytes.saturating_add(n as u64);
-                if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                archive_progress.completed_bytes =
+                    archive_progress.completed_bytes.saturating_add(n as u64);
+                if archive_progress.last_progress.elapsed() >= PROGRESS_INTERVAL {
                     progress(ProgressEvent::bytes(
                         stage_label,
-                        done_bytes,
-                        total_bytes.max(done_bytes),
+                        archive_progress.completed_bytes,
+                        archive_progress
+                            .total_bytes
+                            .max(archive_progress.completed_bytes),
                         format!("exefs/{}", entry.name),
                     ));
-                    last_progress = Instant::now();
+                    archive_progress.last_progress = Instant::now();
                 }
             }
             writer
@@ -1778,6 +2027,7 @@ impl NxArchive {
         stage_label: &str,
         part_label: &str,
         cancelled: &AtomicBool,
+        archive_progress: &mut ArchiveProgress,
         log: &mut L,
         progress: &mut P,
     ) -> Result<(usize, u64), String> {
@@ -1791,6 +2041,9 @@ impl NxArchive {
         let Some(sec_idx) = romfs_idx else {
             return Ok((0, 0));
         };
+        let base_completed = archive_progress.completed_bytes;
+        let grand_total = archive_progress.total_bytes;
+
         if active_nca.has_bktr_patch(sec_idx) {
             let program_id = active_nca.header().program_id;
             let base_fi = self.find_bktr_base_nca_file(active_si, nca_fi, app_idx, program_id)?;
@@ -1810,17 +2063,42 @@ impl NxArchive {
             )?;
             let total_files = romfs.files().len();
             let total_bytes = romfs.total_bytes();
+            let mut prefix_sums = Vec::with_capacity(total_files);
+            let mut acc = 0u64;
+            for f in romfs.files() {
+                prefix_sums.push(acc);
+                acc = acc.saturating_add(f.data_size);
+            }
             log(format!(
                 "  [{part_label}] {total_files} files ({}, BKTR patched)",
                 format_size(total_bytes)
             ));
             let verbose_files = total_files <= 32;
             let mut next_milestone = 10usize;
+            let mut romfs_progress = |ev: ProgressEvent| {
+                let in_romfs = if ev.completed < prefix_sums.len() {
+                    prefix_sums[ev.completed].saturating_add(ev.current_bytes)
+                } else {
+                    total_bytes
+                };
+                let overall = base_completed.saturating_add(in_romfs);
+                let current = if ev.current.is_empty() {
+                    String::new()
+                } else {
+                    format!("{part_label}/{}", ev.current)
+                };
+                progress(ProgressEvent::bytes(
+                    &ev.stage,
+                    overall,
+                    grand_total.max(overall),
+                    current,
+                ));
+            };
             let (done_files, done_bytes) = romfs.extract_all_with_callback(
                 romfs_dir,
                 stage_label,
                 cancelled,
-                progress,
+                &mut romfs_progress,
                 &mut |rel, sz, done, bytes| {
                     if verbose_files {
                         log(format!("    {part_label}/{rel} ({})", format_size(sz)));
@@ -1837,6 +2115,8 @@ impl NxArchive {
                     }
                 },
             )?;
+            archive_progress.completed_bytes = base_completed.saturating_add(done_bytes);
+            archive_progress.last_progress = Instant::now();
             if !verbose_files && total_files > 0 {
                 log(format!(
                     "  [{part_label}] done · {done_files} files ({})",
@@ -1848,17 +2128,42 @@ impl NxArchive {
             let mut romfs = active_nca.open_romfs_section(sec_idx)?;
             let total_files = romfs.files().len();
             let total_bytes = romfs.total_bytes();
+            let mut prefix_sums = Vec::with_capacity(total_files);
+            let mut acc = 0u64;
+            for f in romfs.files() {
+                prefix_sums.push(acc);
+                acc = acc.saturating_add(f.data_size);
+            }
             log(format!(
                 "  [{part_label}] {total_files} files ({})",
                 format_size(total_bytes)
             ));
             let verbose_files = total_files <= 32;
             let mut next_milestone = 10usize;
+            let mut romfs_progress = |ev: ProgressEvent| {
+                let in_romfs = if ev.completed < prefix_sums.len() {
+                    prefix_sums[ev.completed].saturating_add(ev.current_bytes)
+                } else {
+                    total_bytes
+                };
+                let overall = base_completed.saturating_add(in_romfs);
+                let current = if ev.current.is_empty() {
+                    String::new()
+                } else {
+                    format!("{part_label}/{}", ev.current)
+                };
+                progress(ProgressEvent::bytes(
+                    &ev.stage,
+                    overall,
+                    grand_total.max(overall),
+                    current,
+                ));
+            };
             let (done_files, done_bytes) = romfs.extract_all_with_callback(
                 romfs_dir,
                 stage_label,
                 cancelled,
-                progress,
+                &mut romfs_progress,
                 &mut |rel, sz, done, bytes| {
                     if verbose_files {
                         log(format!("    {part_label}/{rel} ({})", format_size(sz)));
@@ -1875,6 +2180,8 @@ impl NxArchive {
                     }
                 },
             )?;
+            archive_progress.completed_bytes = base_completed.saturating_add(done_bytes);
+            archive_progress.last_progress = Instant::now();
             if !verbose_files && total_files > 0 {
                 log(format!(
                     "  [{part_label}] done · {done_files} files ({})",
@@ -1885,12 +2192,14 @@ impl NxArchive {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_native_dnca_app<L: FnMut(String), P: FnMut(ProgressEvent)>(
         &self,
         app_idx: u32,
         app_root: &Path,
         used_dests: &mut BTreeSet<PathBuf>,
         cancelled: &AtomicBool,
+        archive_progress: &mut ArchiveProgress,
         log: &mut L,
         progress: &mut P,
     ) -> Result<(usize, u64), String> {
@@ -1970,6 +2279,7 @@ impl NxArchive {
                 &prog_root.join("exefs"),
                 "Extracting ExeFS…",
                 cancelled,
+                archive_progress,
                 log,
                 progress,
             )?;
@@ -1984,6 +2294,7 @@ impl NxArchive {
                 "Extracting RomFS…",
                 "romfs",
                 cancelled,
+                archive_progress,
                 log,
                 progress,
             )?;
@@ -2065,6 +2376,7 @@ impl NxArchive {
                     "Extracting DLC…",
                     "romfs",
                     cancelled,
+                    archive_progress,
                     log,
                     progress,
                 )?;
@@ -2113,7 +2425,7 @@ impl NxArchive {
         let rec = &self.files[file_idx];
         let out_file = File::create(dest_path)
             .map_err(|e| format!("Failed to create {}: {e}", dest_path.display()))?;
-        let mut writer = BufWriter::new(out_file);
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
         let mut hasher = state.verify_hashes.then(Sha256::new);
         let mut remaining = rec.logical_size;
 
@@ -2128,7 +2440,8 @@ impl NxArchive {
             let logical = match blk.codec {
                 NxCodec::Raw => &state.raw_buf[..],
                 NxCodec::Zstd => {
-                    decode_zstd_block(
+                    decode_zstd_block_with_ctx(
+                        &mut state.dctx,
                         &state.raw_buf,
                         blk.logical_size as usize,
                         &mut state.decoded_buf,
@@ -2322,26 +2635,32 @@ impl NxArchive {
     }
 }
 
-fn parse_media(buf: &[u8]) -> Result<Vec<MediaRecord>, String> {
-    if buf.len() < MEDIA_HEADER_SIZE {
+fn parse_media_from_file(
+    file: &mut File,
+    media_offset: u64,
+    media_size: u64,
+) -> Result<Vec<MediaRecord>, String> {
+    if media_size < MEDIA_HEADER_SIZE as u64 {
         return Err("Truncated NX media header".to_string());
     }
-    if &buf[0..4] != MEDIA_MAGIC {
+    let mut hdr = [0u8; MEDIA_HEADER_SIZE];
+    read_exact_at(file, media_offset, &mut hdr)?;
+    if &hdr[0..4] != MEDIA_MAGIC {
         return Err("Invalid NX media magic".to_string());
     }
-    let ver = u16_at(buf, 4)?;
-    let hdr_size = u16_at(buf, 6)?;
-    let total_size = u64_at(buf, 8)?;
-    let count = u32_at(buf, 16)? as usize;
-    let rec_size = u16_at(buf, 20)?;
-    let reserved0 = u16_at(buf, 22)?;
-    let table_off = u32_at(buf, 24)?;
-    let payload_off = u32_at(buf, 28)?;
+    let ver = u16_at(&hdr, 4)?;
+    let hdr_size = u16_at(&hdr, 6)?;
+    let total_size = u64_at(&hdr, 8)?;
+    let count = u32_at(&hdr, 16)? as usize;
+    let rec_size = u16_at(&hdr, 20)?;
+    let reserved0 = u16_at(&hdr, 22)?;
+    let table_off = u32_at(&hdr, 24)?;
+    let payload_off = u32_at(&hdr, 28)?;
 
     if ver != 1 || hdr_size != MEDIA_HEADER_SIZE as u16 || reserved0 != 0 {
         return Err("Unsupported NX media header fields".to_string());
     }
-    if total_size != buf.len() as u64 {
+    if total_size != media_size {
         return Err("NX media total_size mismatch".to_string());
     }
     if count == 0 || count > MAX_MEDIA_RECORDS {
@@ -2350,31 +2669,45 @@ fn parse_media(buf: &[u8]) -> Result<Vec<MediaRecord>, String> {
     if rec_size != MEDIA_RECORD_SIZE as u16 || table_off != MEDIA_HEADER_SIZE as u32 {
         return Err("Invalid NX media record table layout".to_string());
     }
+    let table_bytes_u64 = (count as u64)
+        .checked_mul(MEDIA_RECORD_SIZE as u64)
+        .ok_or("media table overflow")?;
     let table_end = (MEDIA_HEADER_SIZE as u64)
-        .checked_add(
-            (count as u64)
-                .checked_mul(MEDIA_RECORD_SIZE as u64)
-                .ok_or("media table overflow")?,
-        )
+        .checked_add(table_bytes_u64)
         .ok_or("media table overflow")?;
     let expected_payload = align_up(table_end, ALIGN_16)?;
     if payload_off as u64 != expected_payload {
         return Err("Invalid NX media payload_area_offset".to_string());
     }
-    check_zero_slice(buf, table_end, expected_payload, "media payloads")?;
+    if expected_payload > total_size {
+        return Err("NX media record table out of bounds".to_string());
+    }
+
+    let mut table_buf = vec![0u8; table_bytes_u64 as usize];
+    read_exact_at(
+        file,
+        media_offset + MEDIA_HEADER_SIZE as u64,
+        &mut table_buf,
+    )?;
+    check_zero_gap(
+        file,
+        media_offset + table_end,
+        media_offset + expected_payload,
+        "media payloads",
+    )?;
 
     let mut records = Vec::with_capacity(count);
     let mut cursor = expected_payload;
     for i in 0..count {
-        let at = MEDIA_HEADER_SIZE + i * MEDIA_RECORD_SIZE;
-        let media_type = u16_at(buf, at)?;
-        let codec = buf[at + 2];
-        let flags = buf[at + 3];
-        let stored_size = u64_at(buf, at + 4)?;
-        let logical_size = u64_at(buf, at + 12)?;
-        let data_offset = u64_at(buf, at + 20)?;
-        let sha256 = sha256_at(buf, at + 28)?;
-        let reserved = u32_at(buf, at + 60)?;
+        let at = i * MEDIA_RECORD_SIZE;
+        let media_type = u16_at(&table_buf, at)?;
+        let codec = table_buf[at + 2];
+        let flags = table_buf[at + 3];
+        let stored_size = u64_at(&table_buf, at + 4)?;
+        let logical_size = u64_at(&table_buf, at + 12)?;
+        let data_offset = u64_at(&table_buf, at + 20)?;
+        let sha256 = sha256_at(&table_buf, at + 28)?;
+        let reserved = u32_at(&table_buf, at + 60)?;
 
         if !(1..=5).contains(&media_type) || codec != 0 || flags != 0 || reserved != 0 {
             return Err(format!("Invalid NX media record {i}"));
@@ -2388,7 +2721,12 @@ fn parse_media(buf: &[u8]) -> Result<Vec<MediaRecord>, String> {
                 "NX media record {i} payload offset misaligned or out of order"
             ));
         }
-        check_zero_slice(buf, cursor, expected_off, "media payload")?;
+        check_zero_gap(
+            file,
+            media_offset + cursor,
+            media_offset + expected_off,
+            "media payload",
+        )?;
         cursor = data_offset
             .checked_add(stored_size)
             .ok_or("media payload overflow")?;
@@ -2408,375 +2746,593 @@ fn parse_media(buf: &[u8]) -> Result<Vec<MediaRecord>, String> {
     Ok(records)
 }
 
-fn parse_blocks_and_integrity(
-    idx_bytes: &[u8],
-    int_bytes: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn read_blocks_and_integrity(
+    file: &mut File,
+    block_index_offset: u64,
     block_count: usize,
+    integrity_offset: u64,
+    integrity_size: u64,
     data_offset: u64,
     data_end: u64,
+    expected_sha256: &[u8; 32],
 ) -> Result<(Vec<BlockRecord>, Vec<u32>), String> {
-    let mut blocks = Vec::with_capacity(block_count);
-    let mut prev_end = data_offset;
-    let mut total_checks = 0u64;
+    let idx_total_u64 = (block_count as u64)
+        .checked_mul(BLOCK_SIZE as u64)
+        .ok_or("NX block index size overflow")?;
+    let mut hasher = Sha256::new();
 
-    for i in 0..block_count {
-        let at = i * BLOCK_SIZE;
-        let blk_off = u64_at(idx_bytes, at)?;
-        let stored_size = u32_at(idx_bytes, at + 8)?;
-        let logical_size = u32_at(idx_bytes, at + 12)?;
-        let codec_raw = idx_bytes[at + 16];
-        let flags = idx_bytes[at + 17];
-        let reserved0 = u16_at(idx_bytes, at + 18)?;
-        let first_check = u32_at(idx_bytes, at + 20)?;
+    let parse_res = (|| -> Result<(Vec<BlockRecord>, Vec<u32>), String> {
+        let mut blocks = Vec::with_capacity(block_count);
+        let mut prev_end = data_offset;
+        let mut total_checks = 0u64;
 
-        if flags != 0 || reserved0 != 0 {
-            return Err(format!("Invalid NX block {i} flags/reserved"));
-        }
-        if stored_size == 0 || stored_size > MAX_BLOCK_STORED_SIZE {
-            return Err(format!("Invalid NX block {i} stored_size {stored_size}"));
-        }
-        if logical_size == 0 || logical_size > MAX_BLOCK_LOGICAL_SIZE {
-            return Err(format!("Invalid NX block {i} logical_size {logical_size}"));
-        }
-        let codec = match codec_raw {
-            0 => {
-                if stored_size != logical_size {
-                    return Err(format!("RAW block {i} stored_size != logical_size"));
+        let chunk_recs = (IO_BUF_SIZE / BLOCK_SIZE).max(1);
+        let mut chunk_buf = vec![0u8; chunk_recs * BLOCK_SIZE];
+        let mut done = 0usize;
+        let mut pos = block_index_offset;
+        while done < block_count {
+            let take_recs = (block_count - done).min(chunk_recs);
+            let take_bytes = take_recs * BLOCK_SIZE;
+            read_exact_at(file, pos, &mut chunk_buf[..take_bytes])?;
+            hasher.update(&chunk_buf[..take_bytes]);
+            pos += take_bytes as u64;
+
+            for j in 0..take_recs {
+                let i = done + j;
+                let at = j * BLOCK_SIZE;
+                let blk_off = u64_at(&chunk_buf, at)?;
+                let stored_size = u32_at(&chunk_buf, at + 8)?;
+                let logical_size = u32_at(&chunk_buf, at + 12)?;
+                let codec_raw = chunk_buf[at + 16];
+                let flags = chunk_buf[at + 17];
+                let reserved0 = u16_at(&chunk_buf, at + 18)?;
+                let first_check = u32_at(&chunk_buf, at + 20)?;
+
+                if flags != 0 || reserved0 != 0 {
+                    return Err(format!("Invalid NX block {i} flags/reserved"));
                 }
-                NxCodec::Raw
+                if stored_size == 0 || stored_size > MAX_BLOCK_STORED_SIZE {
+                    return Err(format!("Invalid NX block {i} stored_size {stored_size}"));
+                }
+                if logical_size == 0 || logical_size > MAX_BLOCK_LOGICAL_SIZE {
+                    return Err(format!("Invalid NX block {i} logical_size {logical_size}"));
+                }
+                let codec = match codec_raw {
+                    0 => {
+                        if stored_size != logical_size {
+                            return Err(format!("RAW block {i} stored_size != logical_size"));
+                        }
+                        NxCodec::Raw
+                    }
+                    1 => NxCodec::Zstd,
+                    other => return Err(format!("Unsupported NX block codec {other}")),
+                };
+                if blk_off % ALIGN_16 != 0 || blk_off < align_up(prev_end, ALIGN_16)? {
+                    return Err(format!("NX block {i} offset overlaps or is misaligned"));
+                }
+                let end = blk_off
+                    .checked_add(stored_size as u64)
+                    .ok_or("block end overflow")?;
+                if end > data_end {
+                    return Err(format!("NX block {i} exceeds data region"));
+                }
+                if first_check as u64 != total_checks {
+                    return Err(format!("NX block {i} first_check mismatch"));
+                }
+                total_checks = total_checks
+                    .checked_add(check_count(logical_size) as u64)
+                    .ok_or("integrity check count overflow")?;
+                prev_end = end;
+                blocks.push(BlockRecord {
+                    data_offset: blk_off,
+                    stored_size,
+                    logical_size,
+                    codec,
+                    first_check,
+                });
             }
-            1 => NxCodec::Zstd,
-            other => return Err(format!("Unsupported NX block codec {other}")),
-        };
-        if blk_off % ALIGN_16 != 0 || blk_off < align_up(prev_end, ALIGN_16)? {
-            return Err(format!("NX block {i} offset overlaps or is misaligned"));
+            done += take_recs;
         }
-        let end = blk_off
-            .checked_add(stored_size as u64)
-            .ok_or("block end overflow")?;
-        if end > data_end {
-            return Err(format!("NX block {i} exceeds data region"));
+        if prev_end != data_end {
+            return Err("NX data_size does not end at the last block byte".to_string());
         }
-        if first_check as u64 != total_checks {
-            return Err(format!("NX block {i} first_check mismatch"));
+        if total_checks.checked_mul(INTEGRITY_ENTRY_SIZE as u64) != Some(integrity_size) {
+            return Err(
+                "NX integrity table size does not match total slice check count".to_string(),
+            );
         }
-        total_checks = total_checks
-            .checked_add(check_count(logical_size) as u64)
-            .ok_or("integrity check count overflow")?;
-        prev_end = end;
-        blocks.push(BlockRecord {
-            data_offset: blk_off,
-            stored_size,
-            logical_size,
-            codec,
-            first_check,
-        });
-    }
-    if prev_end != data_end {
-        return Err("NX data_size does not end at the last block byte".to_string());
-    }
-    if total_checks.checked_mul(INTEGRITY_ENTRY_SIZE as u64) != Some(int_bytes.len() as u64) {
-        return Err("NX integrity table size does not match total slice check count".to_string());
-    }
 
-    let mut integrity = Vec::with_capacity(total_checks as usize);
-    for chunk in int_bytes.as_chunks::<4>().0 {
-        integrity.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let total_checks_usize =
+            usize::try_from(total_checks).map_err(|_| "NX integrity table too large for memory")?;
+        let mut integrity = Vec::with_capacity(total_checks_usize);
+        let int_chunk_bytes = (IO_BUF_SIZE / INTEGRITY_ENTRY_SIZE).max(1) * INTEGRITY_ENTRY_SIZE;
+        chunk_buf.resize(int_chunk_bytes, 0);
+        let mut rem = integrity_size;
+        let mut ipos = integrity_offset;
+        while rem > 0 {
+            let take = rem.min(int_chunk_bytes as u64) as usize;
+            read_exact_at(file, ipos, &mut chunk_buf[..take])?;
+            hasher.update(&chunk_buf[..take]);
+            for c in chunk_buf[..take].as_chunks::<4>().0 {
+                integrity.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            ipos += take as u64;
+            rem -= take as u64;
+        }
+        Ok((blocks, integrity))
+    })();
+
+    match parse_res {
+        Ok(parsed) => {
+            let idx_hash: [u8; 32] = hasher.finalize().into();
+            if &idx_hash != expected_sha256 {
+                return Err("NX index_sha256 mismatch".to_string());
+            }
+            Ok(parsed)
+        }
+        Err(parse_err) => {
+            // Preserve hash-mismatch priority if the index/integrity bytes were corrupt.
+            let mut verify_hasher = Sha256::new();
+            hash_file_range(file, block_index_offset, idx_total_u64, &mut verify_hasher)?;
+            hash_file_range(file, integrity_offset, integrity_size, &mut verify_hasher)?;
+            let idx_hash: [u8; 32] = verify_hasher.finalize().into();
+            if &idx_hash != expected_sha256 {
+                return Err("NX index_sha256 mismatch".to_string());
+            }
+            Err(parse_err)
+        }
     }
-    Ok((blocks, integrity))
 }
 
-fn parse_manifest(buf: &[u8], blocks: &[BlockRecord]) -> Result<ParsedManifest, String> {
-    if buf.len() < MANIFEST_HEADER_SIZE {
-        return Err("Truncated NX manifest header".to_string());
-    }
-    if &buf[0..4] != MANIFEST_MAGIC {
-        return Err("Invalid NX manifest magic".to_string());
-    }
-    let ver = u16_at(buf, 4)?;
-    let hdr_size = u16_at(buf, 6)?;
-    let total_size = u64_at(buf, 8)?;
-    let dir_count = u32_at(buf, 16)? as usize;
-    let file_count = u32_at(buf, 20)? as usize;
-    let entry_count = u32_at(buf, 24)? as usize;
-    let block_ref_count = u32_at(buf, 28)? as usize;
-    let dir_off = u64_at(buf, 32)?;
-    let file_off = u64_at(buf, 40)?;
-    let entry_off = u64_at(buf, 48)?;
-    let block_ref_off = u64_at(buf, 56)?;
-    let path_pool_off = u64_at(buf, 64)?;
-    let path_pool_size = u64_at(buf, 72)?;
+fn read_and_parse_manifest(
+    file: &mut File,
+    manifest_offset: u64,
+    manifest_size: u64,
+    expected_sha256: &[u8; 32],
+    blocks: &[BlockRecord],
+) -> Result<ParsedManifest, String> {
+    let mut hasher = Sha256::new();
 
-    if ver != 1 || hdr_size != MANIFEST_HEADER_SIZE as u16 || !all_zero(&buf[80..96]) {
-        return Err("Unsupported NX manifest header fields".to_string());
-    }
-    if total_size != buf.len() as u64 {
-        return Err("NX manifest total_size mismatch".to_string());
-    }
-    if dir_count == 0
-        || dir_count > MAX_DIRECTORIES
-        || file_count > MAX_FILES
-        || entry_count > MAX_ENTRIES
-        || path_pool_size > MAX_MANIFEST_PATH_POOL
-    {
-        return Err("NX manifest count exceeds format limits".to_string());
-    }
+    let parse_res = (|| -> Result<ParsedManifest, String> {
+        if manifest_size < MANIFEST_HEADER_SIZE as u64 {
+            return Err("Truncated NX manifest header".to_string());
+        }
+        let mut hdr = [0u8; MANIFEST_HEADER_SIZE];
+        read_exact_at(file, manifest_offset, &mut hdr)?;
+        hasher.update(hdr);
 
-    let mut cursor = MANIFEST_HEADER_SIZE as u64;
-    let place = |cursor: &mut u64,
-                 off: u64,
-                 count: usize,
-                 elem_size: usize,
-                 align: u64,
-                 label: &str|
-     -> Result<(), String> {
-        if count == 0 {
-            if off != 0 {
-                return Err(format!(
-                    "Empty NX manifest {label} table must have offset 0"
-                ));
-            }
-            return Ok(());
+        if &hdr[0..4] != MANIFEST_MAGIC {
+            return Err("Invalid NX manifest magic".to_string());
         }
-        let expected = align_up(*cursor, align)?;
-        if off != expected {
-            return Err(format!("Invalid NX manifest {label} table offset"));
-        }
-        check_zero_slice(buf, *cursor, expected, label)?;
-        let size = (count as u64)
-            .checked_mul(elem_size as u64)
-            .ok_or_else(|| format!("NX manifest {label} overflow"))?;
-        *cursor = expected
-            .checked_add(size)
-            .ok_or_else(|| format!("NX manifest {label} end overflow"))?;
-        if *cursor > total_size {
-            return Err(format!("NX manifest {label} out of bounds"));
-        }
-        Ok(())
-    };
+        let ver = u16_at(&hdr, 4)?;
+        let hdr_size = u16_at(&hdr, 6)?;
+        let total_size = u64_at(&hdr, 8)?;
+        let dir_count = u32_at(&hdr, 16)? as usize;
+        let file_count = u32_at(&hdr, 20)? as usize;
+        let entry_count = u32_at(&hdr, 24)? as usize;
+        let block_ref_count = u32_at(&hdr, 28)? as usize;
+        let dir_off = u64_at(&hdr, 32)?;
+        let file_off = u64_at(&hdr, 40)?;
+        let entry_off = u64_at(&hdr, 48)?;
+        let block_ref_off = u64_at(&hdr, 56)?;
+        let path_pool_off = u64_at(&hdr, 64)?;
+        let path_pool_size = u64_at(&hdr, 72)?;
 
-    place(
-        &mut cursor,
-        dir_off,
-        dir_count,
-        DIRECTORY_SIZE,
-        ALIGN_8,
-        "directory",
-    )?;
-    place(
-        &mut cursor,
-        file_off,
-        file_count,
-        FILE_SIZE,
-        ALIGN_8,
-        "file",
-    )?;
-    place(
-        &mut cursor,
-        entry_off,
-        entry_count,
-        ENTRY_SIZE,
-        ALIGN_8,
-        "entry",
-    )?;
-    place(
-        &mut cursor,
-        block_ref_off,
-        block_ref_count,
-        BLOCK_REF_SIZE,
-        4,
-        "block_ref",
-    )?;
-
-    let expected_pool = align_up(cursor, ALIGN_8)?;
-    if path_pool_off != expected_pool {
-        return Err("Invalid NX manifest path_pool_offset".to_string());
-    }
-    check_zero_slice(buf, cursor, expected_pool, "path pool")?;
-    let pool_end = expected_pool
-        .checked_add(path_pool_size)
-        .ok_or("path pool overflow")?;
-    if pool_end != total_size {
-        return Err("NX manifest path pool does not end at total_size".to_string());
-    }
-
-    let path_pool = buf[path_pool_off as usize..pool_end as usize].to_vec();
-
-    let mut directories = Vec::with_capacity(dir_count);
-    let mut entry_cursor = 0u64;
-    for i in 0..dir_count {
-        let at = dir_off as usize + i * DIRECTORY_SIZE;
-        let first_entry = u32_at(buf, at)?;
-        let count = u32_at(buf, at + 4)?;
-        let flags = u32_at(buf, at + 8)?;
-        let reserved = u32_at(buf, at + 12)?;
-        if flags != 0 || reserved != 0 {
-            return Err(format!("Invalid NX directory {i} flags/reserved"));
+        if ver != 1 || hdr_size != MANIFEST_HEADER_SIZE as u16 || !all_zero(&hdr[80..96]) {
+            return Err("Unsupported NX manifest header fields".to_string());
         }
-        if first_entry as u64 != entry_cursor {
-            return Err(format!(
-                "NX directory {i} entry range does not partition entry table"
-            ));
+        if total_size != manifest_size {
+            return Err("NX manifest total_size mismatch".to_string());
         }
-        entry_cursor = entry_cursor
-            .checked_add(count as u64)
-            .ok_or("directory entry cursor overflow")?;
-        if entry_cursor > entry_count as u64 {
-            return Err(format!("NX directory {i} entry range out of bounds"));
-        }
-        directories.push(DirectoryRecord {
-            first_entry,
-            entry_count: count,
-        });
-    }
-    if entry_cursor != entry_count as u64 {
-        return Err("NX directory table does not cover all entries".to_string());
-    }
-
-    let mut block_refs = Vec::with_capacity(block_ref_count);
-    for i in 0..block_ref_count {
-        let block_id = u32_at(buf, block_ref_off as usize + i * BLOCK_REF_SIZE)?;
-        if block_id as usize >= blocks.len() {
-            return Err(format!("NX block reference {i} out of bounds"));
-        }
-        block_refs.push(block_id);
-    }
-
-    let mut files = Vec::with_capacity(file_count);
-    let mut ref_cursor = 0u64;
-    for i in 0..file_count {
-        let at = file_off as usize + i * FILE_SIZE;
-        let logical_size = u64_at(buf, at)?;
-        let first_block_ref = u32_at(buf, at + 8)?;
-        let block_count = u32_at(buf, at + 12)?;
-        let chunk_log2 = buf[at + 16];
-        let flags = buf[at + 17];
-        let reserved0 = u16_at(buf, at + 18)?;
-        let content_sha256 = sha256_at(buf, at + 20)?;
-        if logical_size > MAX_ARCHIVE_SIZE {
-            return Err(format!("NX file {i} logical_size exceeds INT64_MAX"));
-        }
-        if !(16..=20).contains(&chunk_log2)
-            || flags != 0
-            || reserved0 != 0
-            || !all_zero(&buf[at + 52..at + 64])
+        if dir_count == 0
+            || dir_count > MAX_DIRECTORIES
+            || file_count > MAX_FILES
+            || entry_count > MAX_ENTRIES
+            || path_pool_size > MAX_MANIFEST_PATH_POOL
         {
-            return Err(format!("Invalid NX file {i} header fields"));
+            return Err("NX manifest count exceeds format limits".to_string());
         }
-        let chunk_size = 1u64 << chunk_log2;
-        let expected_blocks = if logical_size == 0 {
-            0
-        } else {
-            logical_size.div_ceil(chunk_size)
+
+        let mut cursor = MANIFEST_HEADER_SIZE as u64;
+        let place = |cursor: &mut u64,
+                     off: u64,
+                     count: usize,
+                     elem_size: usize,
+                     align: u64,
+                     label: &str|
+         -> Result<(u64, u64), String> {
+            if count == 0 {
+                if off != 0 {
+                    return Err(format!(
+                        "Empty NX manifest {label} table must have offset 0"
+                    ));
+                }
+                return Ok((*cursor, *cursor));
+            }
+            let expected = align_up(*cursor, align)?;
+            if off != expected {
+                return Err(format!("Invalid NX manifest {label} table offset"));
+            }
+            let gap_start = *cursor;
+            let size = (count as u64)
+                .checked_mul(elem_size as u64)
+                .ok_or_else(|| format!("NX manifest {label} overflow"))?;
+            *cursor = expected
+                .checked_add(size)
+                .ok_or_else(|| format!("NX manifest {label} end overflow"))?;
+            if *cursor > total_size {
+                return Err(format!("NX manifest {label} out of bounds"));
+            }
+            Ok((gap_start, expected))
         };
-        if block_count as u64 != expected_blocks {
-            return Err(format!("NX file {i} block_count mismatch"));
+
+        let (dir_gap_s, dir_gap_e) = place(
+            &mut cursor,
+            dir_off,
+            dir_count,
+            DIRECTORY_SIZE,
+            ALIGN_8,
+            "directory",
+        )?;
+        let (file_gap_s, file_gap_e) = place(
+            &mut cursor,
+            file_off,
+            file_count,
+            FILE_SIZE,
+            ALIGN_8,
+            "file",
+        )?;
+        let (entry_gap_s, entry_gap_e) = place(
+            &mut cursor,
+            entry_off,
+            entry_count,
+            ENTRY_SIZE,
+            ALIGN_8,
+            "entry",
+        )?;
+        let (bref_gap_s, bref_gap_e) = place(
+            &mut cursor,
+            block_ref_off,
+            block_ref_count,
+            BLOCK_REF_SIZE,
+            4,
+            "block_ref",
+        )?;
+
+        let pool_gap_s = cursor;
+        let expected_pool = align_up(cursor, ALIGN_8)?;
+        if path_pool_off != expected_pool {
+            return Err("Invalid NX manifest path_pool_offset".to_string());
         }
-        if first_block_ref as u64 != ref_cursor {
-            return Err(format!(
-                "NX file {i} block_ref range does not partition table"
-            ));
+        let pool_end = expected_pool
+            .checked_add(path_pool_size)
+            .ok_or("path pool overflow")?;
+        if pool_end != total_size {
+            return Err("NX manifest path pool does not end at total_size".to_string());
         }
-        ref_cursor = ref_cursor
-            .checked_add(block_count as u64)
-            .ok_or("block_ref cursor overflow")?;
-        if ref_cursor > block_ref_count as u64 {
-            return Err(format!("NX file {i} block_ref range out of bounds"));
-        }
-        if logical_size == 0 && content_sha256 != EMPTY_SHA256 {
-            return Err(format!("Empty NX file {i} has non-empty SHA-256"));
-        }
-        // Verify referenced block logical sizes match chunk boundaries.
-        for r in 0..block_count as usize {
-            let block_id = block_refs[first_block_ref as usize + r] as usize;
-            let expected_len = if r + 1 == block_count as usize {
-                logical_size - (r as u64) * chunk_size
-            } else {
-                chunk_size
-            };
-            if blocks[block_id].logical_size as u64 != expected_len {
-                return Err(format!(
-                    "NX file {i} block {r} logical size mismatch (expected {expected_len}, got {})",
-                    blocks[block_id].logical_size
-                ));
+
+        // 1. Stream directories.
+        check_zero_gap_hashed(
+            file,
+            manifest_offset + dir_gap_s,
+            manifest_offset + dir_gap_e,
+            "directory",
+            &mut hasher,
+        )?;
+        let mut chunk_buf = Vec::new();
+        let mut directories = Vec::with_capacity(dir_count);
+        let mut entry_cursor = 0u64;
+        {
+            let chunk_recs = (IO_BUF_SIZE / DIRECTORY_SIZE).max(1);
+            chunk_buf.resize(chunk_recs * DIRECTORY_SIZE, 0);
+            let mut done = 0usize;
+            let mut pos = manifest_offset + dir_off;
+            while done < dir_count {
+                let take_recs = (dir_count - done).min(chunk_recs);
+                let take_bytes = take_recs * DIRECTORY_SIZE;
+                read_exact_at(file, pos, &mut chunk_buf[..take_bytes])?;
+                hasher.update(&chunk_buf[..take_bytes]);
+                pos += take_bytes as u64;
+                for j in 0..take_recs {
+                    let i = done + j;
+                    let at = j * DIRECTORY_SIZE;
+                    let first_entry = u32_at(&chunk_buf, at)?;
+                    let count = u32_at(&chunk_buf, at + 4)?;
+                    let flags = u32_at(&chunk_buf, at + 8)?;
+                    let reserved = u32_at(&chunk_buf, at + 12)?;
+                    if flags != 0 || reserved != 0 {
+                        return Err(format!("Invalid NX directory {i} flags/reserved"));
+                    }
+                    if first_entry as u64 != entry_cursor {
+                        return Err(format!(
+                            "NX directory {i} entry range does not partition entry table"
+                        ));
+                    }
+                    entry_cursor = entry_cursor
+                        .checked_add(count as u64)
+                        .ok_or("directory entry cursor overflow")?;
+                    if entry_cursor > entry_count as u64 {
+                        return Err(format!("NX directory {i} entry range out of bounds"));
+                    }
+                    directories.push(DirectoryRecord {
+                        first_entry,
+                        entry_count: count,
+                    });
+                }
+                done += take_recs;
             }
         }
-        files.push(FileRecord {
-            logical_size,
-            first_block_ref,
-            block_count,
-            chunk_size_log2: chunk_log2,
-            content_sha256,
-        });
-    }
-    if ref_cursor != block_ref_count as u64 {
-        return Err("NX file table does not cover all block references".to_string());
-    }
+        if entry_cursor != entry_count as u64 {
+            return Err("NX directory table does not cover all entries".to_string());
+        }
 
-    let mut entries = Vec::with_capacity(entry_count);
-    for i in 0..entry_count {
-        let at = entry_off as usize + i * ENTRY_SIZE;
-        let name_off = u64_at(buf, at)?;
-        let name_len = u32_at(buf, at + 8)?;
-        let target_index = u32_at(buf, at + 12)?;
-        let kind = buf[at + 16];
-        let flags = buf[at + 17];
-        let reserved0 = u16_at(buf, at + 18)?;
-        let reserved1 = u32_at(buf, at + 20)?;
-        if flags != 0 || reserved0 != 0 || reserved1 != 0 {
-            return Err(format!("Invalid NX entry {i} flags/reserved"));
+        // 2. Stream files.
+        check_zero_gap_hashed(
+            file,
+            manifest_offset + file_gap_s,
+            manifest_offset + file_gap_e,
+            "file",
+            &mut hasher,
+        )?;
+        let mut files = Vec::with_capacity(file_count);
+        let mut ref_cursor = 0u64;
+        if file_count > 0 {
+            let chunk_recs = (IO_BUF_SIZE / FILE_SIZE).max(1);
+            chunk_buf.resize(chunk_recs * FILE_SIZE, 0);
+            let mut done = 0usize;
+            let mut pos = manifest_offset + file_off;
+            while done < file_count {
+                let take_recs = (file_count - done).min(chunk_recs);
+                let take_bytes = take_recs * FILE_SIZE;
+                read_exact_at(file, pos, &mut chunk_buf[..take_bytes])?;
+                hasher.update(&chunk_buf[..take_bytes]);
+                pos += take_bytes as u64;
+                for j in 0..take_recs {
+                    let i = done + j;
+                    let at = j * FILE_SIZE;
+                    let logical_size = u64_at(&chunk_buf, at)?;
+                    let first_block_ref = u32_at(&chunk_buf, at + 8)?;
+                    let block_count = u32_at(&chunk_buf, at + 12)?;
+                    let chunk_log2 = chunk_buf[at + 16];
+                    let flags = chunk_buf[at + 17];
+                    let reserved0 = u16_at(&chunk_buf, at + 18)?;
+                    let content_sha256 = sha256_at(&chunk_buf, at + 20)?;
+                    if logical_size > MAX_ARCHIVE_SIZE {
+                        return Err(format!("NX file {i} logical_size exceeds INT64_MAX"));
+                    }
+                    if !(16..=20).contains(&chunk_log2)
+                        || flags != 0
+                        || reserved0 != 0
+                        || !all_zero(&chunk_buf[at + 52..at + 64])
+                    {
+                        return Err(format!("Invalid NX file {i} header fields"));
+                    }
+                    let chunk_size = 1u64 << chunk_log2;
+                    let expected_blocks = if logical_size == 0 {
+                        0
+                    } else {
+                        logical_size.div_ceil(chunk_size)
+                    };
+                    if block_count as u64 != expected_blocks {
+                        return Err(format!("NX file {i} block_count mismatch"));
+                    }
+                    if first_block_ref as u64 != ref_cursor {
+                        return Err(format!(
+                            "NX file {i} block_ref range does not partition table"
+                        ));
+                    }
+                    ref_cursor = ref_cursor
+                        .checked_add(block_count as u64)
+                        .ok_or("block_ref cursor overflow")?;
+                    if ref_cursor > block_ref_count as u64 {
+                        return Err(format!("NX file {i} block_ref range out of bounds"));
+                    }
+                    if logical_size == 0 && content_sha256 != EMPTY_SHA256 {
+                        return Err(format!("Empty NX file {i} has non-empty SHA-256"));
+                    }
+                    files.push(FileRecord {
+                        logical_size,
+                        first_block_ref,
+                        block_count,
+                        chunk_size_log2: chunk_log2,
+                        content_sha256,
+                    });
+                }
+                done += take_recs;
+            }
         }
-        let end = name_off
-            .checked_add(name_len as u64)
-            .ok_or("entry name overflow")?;
-        if name_len == 0 || name_off < path_pool_off || end > pool_end {
-            return Err(format!("NX entry {i} name out of path pool bounds"));
+        if ref_cursor != block_ref_count as u64 {
+            return Err("NX file table does not cover all block references".to_string());
         }
-        let rel_off = name_off - path_pool_off;
-        let rel_end = end - path_pool_off;
-        let name = std::str::from_utf8(&path_pool[rel_off as usize..rel_end as usize])
-            .map_err(|_| format!("NX entry {i} name is not valid UTF-8"))?;
-        validate_manifest_name(name)?;
-        match kind {
-            1 => {
-                if target_index as usize >= dir_count {
-                    return Err(format!("NX entry {i} directory target out of bounds"));
+
+        // 3. Stream entries.
+        check_zero_gap_hashed(
+            file,
+            manifest_offset + entry_gap_s,
+            manifest_offset + entry_gap_e,
+            "entry",
+            &mut hasher,
+        )?;
+        let mut entries = Vec::with_capacity(entry_count);
+        if entry_count > 0 {
+            let chunk_recs = (IO_BUF_SIZE / ENTRY_SIZE).max(1);
+            chunk_buf.resize(chunk_recs * ENTRY_SIZE, 0);
+            let mut done = 0usize;
+            let mut pos = manifest_offset + entry_off;
+            while done < entry_count {
+                let take_recs = (entry_count - done).min(chunk_recs);
+                let take_bytes = take_recs * ENTRY_SIZE;
+                read_exact_at(file, pos, &mut chunk_buf[..take_bytes])?;
+                hasher.update(&chunk_buf[..take_bytes]);
+                pos += take_bytes as u64;
+                for j in 0..take_recs {
+                    let i = done + j;
+                    let at = j * ENTRY_SIZE;
+                    let name_off = u64_at(&chunk_buf, at)?;
+                    let name_len = u32_at(&chunk_buf, at + 8)?;
+                    let target_index = u32_at(&chunk_buf, at + 12)?;
+                    let kind = chunk_buf[at + 16];
+                    let flags = chunk_buf[at + 17];
+                    let reserved0 = u16_at(&chunk_buf, at + 18)?;
+                    let reserved1 = u32_at(&chunk_buf, at + 20)?;
+                    if flags != 0 || reserved0 != 0 || reserved1 != 0 {
+                        return Err(format!("Invalid NX entry {i} flags/reserved"));
+                    }
+                    let end = name_off
+                        .checked_add(name_len as u64)
+                        .ok_or("entry name overflow")?;
+                    if name_len == 0 || name_off < path_pool_off || end > pool_end {
+                        return Err(format!("NX entry {i} name out of path pool bounds"));
+                    }
+                    match kind {
+                        1 => {
+                            if target_index as usize >= dir_count {
+                                return Err(format!("NX entry {i} directory target out of bounds"));
+                            }
+                        }
+                        2 => {
+                            if target_index as usize >= file_count {
+                                return Err(format!("NX entry {i} file target out of bounds"));
+                            }
+                        }
+                        other => return Err(format!("Unsupported NX entry kind {other}")),
+                    }
+                    entries.push(EntryRecord {
+                        name_offset: name_off - path_pool_off,
+                        name_length: name_len,
+                        target_index,
+                        kind,
+                    });
+                }
+                done += take_recs;
+            }
+        }
+
+        // 4. Stream block_refs.
+        check_zero_gap_hashed(
+            file,
+            manifest_offset + bref_gap_s,
+            manifest_offset + bref_gap_e,
+            "block_ref",
+            &mut hasher,
+        )?;
+        let mut block_refs = Vec::with_capacity(block_ref_count);
+        if block_ref_count > 0 {
+            let chunk_recs = (IO_BUF_SIZE / BLOCK_REF_SIZE).max(1);
+            chunk_buf.resize(chunk_recs * BLOCK_REF_SIZE, 0);
+            let mut done = 0usize;
+            let mut pos = manifest_offset + block_ref_off;
+            while done < block_ref_count {
+                let take_recs = (block_ref_count - done).min(chunk_recs);
+                let take_bytes = take_recs * BLOCK_REF_SIZE;
+                read_exact_at(file, pos, &mut chunk_buf[..take_bytes])?;
+                hasher.update(&chunk_buf[..take_bytes]);
+                pos += take_bytes as u64;
+                for (j, c) in chunk_buf[..take_bytes]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let i = done + j;
+                    let block_id = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if block_id as usize >= blocks.len() {
+                        return Err(format!("NX block reference {i} out of bounds"));
+                    }
+                    block_refs.push(block_id);
+                }
+                done += take_recs;
+            }
+        }
+        drop(chunk_buf);
+
+        // 5. Read path_pool directly into its single owned Vec<u8> (no extra copy).
+        check_zero_gap_hashed(
+            file,
+            manifest_offset + pool_gap_s,
+            manifest_offset + expected_pool,
+            "path pool",
+            &mut hasher,
+        )?;
+        let pool_len = usize::try_from(path_pool_size)
+            .map_err(|_| "NX manifest path pool too large for memory")?;
+        let mut path_pool = vec![0u8; pool_len];
+        if !path_pool.is_empty() {
+            read_exact_at(file, manifest_offset + path_pool_off, &mut path_pool)?;
+            hasher.update(&path_pool);
+        }
+
+        // Verify Manifest SHA-256 before post-read cross-checks.
+        let man_hash: [u8; 32] = hasher.finalize().into();
+        if &man_hash != expected_sha256 {
+            return Err("NX manifest SHA-256 mismatch".to_string());
+        }
+
+        // Cross-check referenced block logical sizes against file chunk boundaries.
+        for (i, f) in files.iter().enumerate() {
+            let chunk_size = 1u64 << f.chunk_size_log2;
+            for r in 0..f.block_count as usize {
+                let block_id = block_refs[f.first_block_ref as usize + r] as usize;
+                let expected_len = if r + 1 == f.block_count as usize {
+                    f.logical_size - (r as u64) * chunk_size
+                } else {
+                    chunk_size
+                };
+                if blocks[block_id].logical_size as u64 != expected_len {
+                    return Err(format!(
+                        "NX file {i} block {r} logical size mismatch (expected {expected_len}, got {})",
+                        blocks[block_id].logical_size
+                    ));
                 }
             }
-            2 => {
-                if target_index as usize >= file_count {
-                    return Err(format!("NX entry {i} file target out of bounds"));
+        }
+
+        // Validate entry names (UTF-8 and path-component safety).
+        for (i, e) in entries.iter().enumerate() {
+            let s = e.name_offset as usize;
+            let end = s + e.name_length as usize;
+            let name = std::str::from_utf8(&path_pool[s..end])
+                .map_err(|_| format!("NX entry {i} name is not valid UTF-8"))?;
+            validate_manifest_name(name)?;
+        }
+
+        // Check strict bytewise sorting of entries within each directory.
+        for (di, dir) in directories.iter().enumerate() {
+            let mut prev: Option<&[u8]> = None;
+            for ei in dir.first_entry..dir.first_entry + dir.entry_count {
+                let e = &entries[ei as usize];
+                let name = &path_pool
+                    [e.name_offset as usize..(e.name_offset + e.name_length as u64) as usize];
+                if let Some(p) = prev
+                    && p >= name
+                {
+                    return Err(format!(
+                        "NX directory {di} entries are duplicate or unsorted"
+                    ));
                 }
+                prev = Some(name);
             }
-            other => return Err(format!("Unsupported NX entry kind {other}")),
         }
-        entries.push(EntryRecord {
-            name_offset: rel_off,
-            name_length: name_len,
-            target_index,
-            kind,
-        });
-    }
 
-    // Check strict bytewise sorting of entries within each directory.
-    for (di, dir) in directories.iter().enumerate() {
-        let mut prev: Option<&[u8]> = None;
-        for ei in dir.first_entry..dir.first_entry + dir.entry_count {
-            let e = &entries[ei as usize];
-            let name =
-                &path_pool[e.name_offset as usize..(e.name_offset + e.name_length as u64) as usize];
-            if let Some(p) = prev
-                && p >= name
-            {
-                return Err(format!(
-                    "NX directory {di} entries are duplicate or unsorted"
-                ));
+        Ok((directories, files, entries, block_refs, path_pool))
+    })();
+
+    match parse_res {
+        Ok(parsed) => Ok(parsed),
+        Err(parse_err) => {
+            if parse_err == "NX manifest SHA-256 mismatch" {
+                return Err(parse_err);
             }
-            prev = Some(name);
+            let mut verify_hasher = Sha256::new();
+            hash_file_range(file, manifest_offset, manifest_size, &mut verify_hasher)?;
+            let man_hash: [u8; 32] = verify_hasher.finalize().into();
+            if &man_hash != expected_sha256 {
+                return Err("NX manifest SHA-256 mismatch".to_string());
+            }
+            Err(parse_err)
         }
     }
-
-    Ok((directories, files, entries, block_refs, path_pool))
 }
 
 struct ParsedCatalog {
@@ -4338,9 +4894,8 @@ where
     let mut total_snap_files = 0usize;
     let mut total_snap_bytes = 0u64;
     for snap in archive.snapshots() {
-        let (f, b) = archive.snapshot_totals(snap.root_directory);
-        total_snap_files += f;
-        total_snap_bytes = total_snap_bytes.saturating_add(b);
+        total_snap_files += snap.file_count;
+        total_snap_bytes = total_snap_bytes.saturating_add(snap.logical_size);
     }
 
     log(format!(
@@ -4365,7 +4920,7 @@ where
     let snap_count = archive.snapshots().len();
     for (idx, (snap, dest)) in archive.snapshots().iter().zip(dests.iter()).enumerate() {
         let app = &archive.applications()[snap.application_index as usize];
-        let (s_files, s_bytes) = archive.snapshot_totals(snap.root_directory);
+        let (s_files, s_bytes) = (snap.file_count, snap.logical_size);
         let tid = if snap.kind == NxSnapshotKind::Dlc {
             snap.addon_title_id().unwrap_or(app.id)
         } else {
@@ -4423,18 +4978,47 @@ where
     let mut completed_bytes = 0u64;
     let mut used_dests = BTreeSet::new();
 
+    // Compute unified byte denominator across all native DNCA partitions and tree snapshots.
+    let extractable: Vec<usize> = archive
+        .snapshots()
+        .iter()
+        .enumerate()
+        .filter(|(_, snap)| snap.is_tree)
+        .map(|(si, _)| si)
+        .collect();
+    let tree_total_bytes: u64 = extractable
+        .iter()
+        .map(|&si| archive.snapshots()[si].logical_size)
+        .sum();
+    let native_apps: Vec<usize> = archive
+        .applications()
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| {
+            (app.first_snapshot..app.first_snapshot + app.snapshot_count)
+                .any(|si| !archive.snapshots()[si as usize].is_tree)
+        })
+        .map(|(ai, _)| ai)
+        .collect();
+    let mut native_total_bytes = 0u64;
+    for &ai in &native_apps {
+        native_total_bytes =
+            native_total_bytes.saturating_add(archive.measure_native_dnca_app(ai as u32)?);
+    }
+    let mut archive_progress = ArchiveProgress {
+        completed_bytes: 0,
+        total_bytes: native_total_bytes.saturating_add(tree_total_bytes),
+        last_progress: Instant::now(),
+    };
+
     // 1. Extract native decrypted NCA (DNCA) applications.
     let multi_app = archive.applications().len() > 1;
     let mut app_id_counts = HashMap::<u64, usize>::new();
     for app in archive.applications() {
         *app_id_counts.entry(app.id).or_default() += 1;
     }
-    for (ai, app) in archive.applications().iter().enumerate() {
-        let has_native = (app.first_snapshot..app.first_snapshot + app.snapshot_count)
-            .any(|si| !archive.snapshots()[si as usize].is_tree);
-        if !has_native {
-            continue;
-        }
+    for ai in native_apps {
+        let app = &archive.applications()[ai];
         let app_root = if !multi_app {
             out_dir.to_path_buf()
         } else if app_id_counts.get(&app.id).copied().unwrap_or(0) > 1 {
@@ -4447,6 +5031,7 @@ where
             &app_root,
             &mut used_dests,
             cancelled,
+            &mut archive_progress,
             log,
             progress,
         )?;
@@ -4455,26 +5040,10 @@ where
     }
 
     // 2. Extract tree snapshots (exefs/ + romfs/ + DLC + generic file trees).
-    let extractable: Vec<usize> = archive
-        .snapshots()
-        .iter()
-        .enumerate()
-        .filter(|(_, snap)| snap.is_tree)
-        .map(|(si, _)| si)
-        .collect();
-
     if extractable.is_empty() {
         return Ok((completed_files, completed_bytes));
     }
 
-    let total_bytes: u64 = extractable
-        .iter()
-        .map(|&si| {
-            archive
-                .snapshot_totals(archive.snapshots()[si].root_directory)
-                .1
-        })
-        .sum();
     let mut src = File::open(archive_path)
         .map_err(|e| format!("Failed to open {}: {e}", archive_path.display()))?;
     let mut state = ExtractState {
@@ -4483,10 +5052,15 @@ where
         cancelled,
         raw_buf: Vec::new(),
         decoded_buf: Vec::new(),
+        dctx: zstd::zstd_safe::DCtx::create(),
         completed_files,
-        completed_bytes,
-        total_bytes: total_bytes.saturating_add(completed_bytes),
-        last_progress: Instant::now(),
+        completed_bytes: archive_progress.completed_bytes,
+        total_bytes: archive_progress.total_bytes.max(
+            archive_progress
+                .completed_bytes
+                .saturating_add(tree_total_bytes),
+        ),
+        last_progress: archive_progress.last_progress,
         log,
         progress,
     };
@@ -4504,7 +5078,7 @@ where
                 dest.display()
             ));
         }
-        let (snap_files, snap_bytes) = archive.snapshot_totals(snap.root_directory);
+        let (snap_files, snap_bytes) = (snap.file_count, snap.logical_size);
         let stage_label = match snap.kind {
             NxSnapshotKind::Dlc => "Extracting DLC…",
             NxSnapshotKind::Update | NxSnapshotKind::StandaloneUpdate => "Extracting update…",
@@ -4705,6 +5279,417 @@ mod tests {
         assert_eq!(
             archive.program_root(app_root, 0, Some(1)),
             app_root.join("programs").join("0100000000010001")
+        );
+    }
+
+    /// Build a minimal valid v0.3 `.nx` archive containing a single snapshot with the given
+    /// root files `(name, contents, use_zstd)` and optional extra orphan block.
+    fn build_synthetic_nx(files_spec: &[(&str, &[u8], bool)], add_orphan_block: bool) -> Vec<u8> {
+        fn pad_to(buf: &mut Vec<u8>, align: usize) {
+            let rem = buf.len() % align;
+            if rem != 0 {
+                buf.resize(buf.len() + (align - rem), 0);
+            }
+        }
+
+        let mut out = vec![0u8; HEADER_AREA_SIZE as usize];
+
+        // 1. Data region: encode blocks.
+        struct Blk {
+            off: u64,
+            stored: u32,
+            logical: u32,
+            codec: u8,
+            first_check: u32,
+        }
+        let mut blocks = Vec::new();
+        let mut integrity = Vec::new();
+        let mut file_recs = Vec::new();
+        let mut block_refs = Vec::new();
+
+        for &(_, data, use_zstd) in files_spec {
+            let first_ref = block_refs.len() as u32;
+            let sha: [u8; 32] = Sha256::digest(data).into();
+            if !data.is_empty() {
+                pad_to(&mut out, ALIGN_16 as usize);
+                let blk_off = out.len() as u64;
+                let (stored, codec) = if use_zstd {
+                    let compressed = zstd::bulk::compress(data, 1).unwrap();
+                    (compressed, 1u8)
+                } else {
+                    (data.to_vec(), 0u8)
+                };
+                out.extend_from_slice(&stored);
+                let first_check = integrity.len() as u32;
+                let checks = check_count(data.len() as u32) as usize;
+                for k in 0..checks {
+                    let s = k * CHECK_SIZE_BYTES as usize;
+                    let e = (s + CHECK_SIZE_BYTES as usize).min(data.len());
+                    integrity.push(crc32c(&data[s..e]));
+                }
+                let block_id = blocks.len() as u32;
+                blocks.push(Blk {
+                    off: blk_off,
+                    stored: stored.len() as u32,
+                    logical: data.len() as u32,
+                    codec,
+                    first_check,
+                });
+                block_refs.push(block_id);
+                file_recs.push((data.len() as u64, first_ref, 1u32, sha));
+            } else {
+                file_recs.push((0u64, first_ref, 0u32, sha));
+            }
+        }
+        if add_orphan_block {
+            pad_to(&mut out, ALIGN_16 as usize);
+            let orphan = b"orphan-block-payload";
+            let blk_off = out.len() as u64;
+            out.extend_from_slice(orphan);
+            let first_check = integrity.len() as u32;
+            integrity.push(crc32c(orphan));
+            blocks.push(Blk {
+                off: blk_off,
+                stored: orphan.len() as u32,
+                logical: orphan.len() as u32,
+                codec: 0,
+                first_check,
+            });
+        }
+        let data_offset = if blocks.is_empty() {
+            0
+        } else {
+            DATA_START_OFFSET
+        };
+        let data_size = if blocks.is_empty() {
+            0
+        } else {
+            out.len() as u64 - DATA_START_OFFSET
+        };
+
+        // 2. Catalog (1 app, 1 program, 1 base snapshot).
+        pad_to(&mut out, ALIGN_16 as usize);
+        let catalog_offset = out.len() as u64;
+        let app_id = 0x0100_0000_0001_0000u64;
+        let prog_id = app_id;
+
+        // Compute canonical snapshot identity v3.
+        let mut nodes: Vec<(u8, &str, u64, [u8; 32])> = vec![(1, "", 0, [0; 32])];
+        let mut logical_sum = 0u64;
+        for (idx, &(name, data, _)) in files_spec.iter().enumerate() {
+            nodes.push((2, name, data.len() as u64, file_recs[idx].3));
+            logical_sum += data.len() as u64;
+        }
+        nodes.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+        let mut id_hasher = Sha256::new();
+        id_hasher.update(b"NX-SNAPSHOT-ID\0");
+        id_hasher.update(3u16.to_le_bytes());
+        id_hasher.update([NxPlatform::Switch1.as_u8()]);
+        id_hasher.update(app_id.to_le_bytes());
+        id_hasher.update(prog_id.to_le_bytes());
+        id_hasher.update([NxSnapshotKind::Base.as_u8()]);
+        id_hasher.update(0u32.to_le_bytes());
+        id_hasher.update([0u8; 16]);
+        id_hasher.update((nodes.len() as u32).to_le_bytes());
+        for (kind, path, size, sha) in &nodes {
+            id_hasher.update([*kind]);
+            id_hasher.update((path.len() as u32).to_le_bytes());
+            id_hasher.update(path.as_bytes());
+            if *kind == 2 {
+                id_hasher.update(size.to_le_bytes());
+                id_hasher.update(sha);
+            }
+        }
+        let snap_identity: [u8; 32] = id_hasher.finalize().into();
+
+        let app_off = CATALOG_HEADER_SIZE as u64;
+        let prog_off = app_off + APPLICATION_SIZE as u64;
+        let snap_off = prog_off + PROGRAM_SIZE as u64;
+        let pool_off = snap_off + SNAPSHOT_SIZE as u64;
+        let catalog_size = pool_off;
+
+        let mut cat = vec![0u8; catalog_size as usize];
+        cat[0..4].copy_from_slice(CATALOG_MAGIC);
+        cat[4..6].copy_from_slice(&1u16.to_le_bytes());
+        cat[6..8].copy_from_slice(&(CATALOG_HEADER_SIZE as u16).to_le_bytes());
+        cat[8..16].copy_from_slice(&catalog_size.to_le_bytes());
+        cat[20..24].copy_from_slice(&1u32.to_le_bytes()); // app_count
+        cat[24..28].copy_from_slice(&1u32.to_le_bytes()); // prog_count
+        cat[28..32].copy_from_slice(&1u32.to_le_bytes()); // snap_count
+        cat[48..56].copy_from_slice(&app_off.to_le_bytes());
+        cat[56..64].copy_from_slice(&prog_off.to_le_bytes());
+        cat[64..72].copy_from_slice(&snap_off.to_le_bytes());
+        cat[96..104].copy_from_slice(&pool_off.to_le_bytes());
+
+        // App 0
+        let a = app_off as usize;
+        cat[a..a + 8].copy_from_slice(&app_id.to_le_bytes());
+        cat[a + 8] = NxPlatform::Switch1.as_u8();
+        cat[a + 9] = APP_FLAG_HAS_BASE;
+        cat[a + 12..a + 16].copy_from_slice(&0u32.to_le_bytes()); // first_program
+        cat[a + 16..a + 20].copy_from_slice(&1u32.to_le_bytes()); // program_count
+        cat[a + 20..a + 24].copy_from_slice(&0u32.to_le_bytes()); // first_snapshot
+        cat[a + 24..a + 28].copy_from_slice(&1u32.to_le_bytes()); // snapshot_count
+        cat[a + 28..a + 32].copy_from_slice(&ABSENT_U32.to_le_bytes()); // title_off
+        cat[a + 36..a + 40].copy_from_slice(&ABSENT_U32.to_le_bytes()); // pub_off
+        cat[a + 44..a + 48].copy_from_slice(&ABSENT_U32.to_le_bytes()); // default_icon
+        cat[a + 56..a + 60].copy_from_slice(&ABSENT_U32.to_le_bytes()); // nacp
+        cat[a + 68..a + 72].copy_from_slice(&ABSENT_U32.to_le_bytes()); // meta_snap
+
+        // Program 0
+        let p = prog_off as usize;
+        cat[p..p + 8].copy_from_slice(&prog_id.to_le_bytes());
+        cat[p + 8..p + 12].copy_from_slice(&0u32.to_le_bytes()); // app_idx
+        cat[p + 12] = 0; // kind = main
+        cat[p + 32..p + 36].copy_from_slice(&0u32.to_le_bytes()); // first_snap
+        cat[p + 36..p + 40].copy_from_slice(&1u32.to_le_bytes()); // snap_count
+        cat[p + 40..p + 44].copy_from_slice(&ABSENT_U32.to_le_bytes()); // npdm
+
+        // Snapshot 0
+        let s = snap_off as usize;
+        cat[s..s + 4].copy_from_slice(&0u32.to_le_bytes()); // prog_idx
+        cat[s + 4] = NxSnapshotKind::Base.as_u8();
+        cat[s + 12..s + 16].copy_from_slice(&0u32.to_le_bytes()); // root_dir
+        cat[s + 16..s + 24].copy_from_slice(&logical_sum.to_le_bytes());
+        cat[s + 24..s + 28].copy_from_slice(&ABSENT_U32.to_le_bytes()); // dv_off
+        cat[s + 56..s + 88].copy_from_slice(&snap_identity);
+
+        let catalog_sha256: [u8; 32] = Sha256::digest(&cat).into();
+        out.extend_from_slice(&cat);
+
+        // 3. Manifest (1 root dir, sorted entries).
+        pad_to(&mut out, ALIGN_16 as usize);
+        let manifest_offset = out.len() as u64;
+        let mut sorted_indices: Vec<usize> = (0..files_spec.len()).collect();
+        sorted_indices.sort_by(|&a, &b| files_spec[a].0.as_bytes().cmp(files_spec[b].0.as_bytes()));
+
+        let mut path_pool = Vec::new();
+        let mut name_spans = Vec::new();
+        for &idx in &sorted_indices {
+            let name = files_spec[idx].0.as_bytes();
+            let rel = path_pool.len() as u64;
+            path_pool.extend_from_slice(name);
+            name_spans.push((rel, name.len() as u32, idx as u32));
+        }
+
+        let mut man = vec![0u8; MANIFEST_HEADER_SIZE];
+        let dir_off = man.len() as u64;
+        man.extend_from_slice(&0u32.to_le_bytes()); // first_entry
+        man.extend_from_slice(&(sorted_indices.len() as u32).to_le_bytes()); // entry_count
+        man.extend_from_slice(&0u32.to_le_bytes()); // flags
+        man.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+        let file_off = if file_recs.is_empty() {
+            0
+        } else {
+            pad_to(&mut man, ALIGN_8 as usize);
+            let off = man.len() as u64;
+            for &(sz, fref, bcnt, sha) in &file_recs {
+                man.extend_from_slice(&sz.to_le_bytes());
+                man.extend_from_slice(&fref.to_le_bytes());
+                man.extend_from_slice(&bcnt.to_le_bytes());
+                man.push(20); // chunk_size_log2 = 1 MiB
+                man.push(0); // flags
+                man.extend_from_slice(&0u16.to_le_bytes());
+                man.extend_from_slice(&sha);
+                man.extend_from_slice(&[0u8; 12]);
+            }
+            off
+        };
+
+        let entry_off = if name_spans.is_empty() {
+            0
+        } else {
+            pad_to(&mut man, ALIGN_8 as usize);
+            let off = man.len() as u64;
+            // Placeholder; we fill name_off once path_pool_off is known.
+            man.resize(man.len() + name_spans.len() * ENTRY_SIZE, 0);
+            off
+        };
+
+        let block_ref_off = if block_refs.is_empty() {
+            0
+        } else {
+            pad_to(&mut man, 4);
+            let off = man.len() as u64;
+            for &bid in &block_refs {
+                man.extend_from_slice(&bid.to_le_bytes());
+            }
+            off
+        };
+
+        pad_to(&mut man, ALIGN_8 as usize);
+        let path_pool_off = man.len() as u64;
+        man.extend_from_slice(&path_pool);
+
+        // Fill entries now that path_pool_off is known.
+        for (i, &(rel, len, target)) in name_spans.iter().enumerate() {
+            let at = entry_off as usize + i * ENTRY_SIZE;
+            man[at..at + 8].copy_from_slice(&(path_pool_off + rel).to_le_bytes());
+            man[at + 8..at + 12].copy_from_slice(&len.to_le_bytes());
+            man[at + 12..at + 16].copy_from_slice(&target.to_le_bytes());
+            man[at + 16] = 2; // file
+        }
+
+        let manifest_size = man.len() as u64;
+        man[0..4].copy_from_slice(MANIFEST_MAGIC);
+        man[4..6].copy_from_slice(&1u16.to_le_bytes());
+        man[6..8].copy_from_slice(&(MANIFEST_HEADER_SIZE as u16).to_le_bytes());
+        man[8..16].copy_from_slice(&manifest_size.to_le_bytes());
+        man[16..20].copy_from_slice(&1u32.to_le_bytes()); // dir_count
+        man[20..24].copy_from_slice(&(file_recs.len() as u32).to_le_bytes());
+        man[24..28].copy_from_slice(&(name_spans.len() as u32).to_le_bytes());
+        man[28..32].copy_from_slice(&(block_refs.len() as u32).to_le_bytes());
+        man[32..40].copy_from_slice(&dir_off.to_le_bytes());
+        man[40..48].copy_from_slice(&file_off.to_le_bytes());
+        man[48..56].copy_from_slice(&entry_off.to_le_bytes());
+        man[56..64].copy_from_slice(&block_ref_off.to_le_bytes());
+        man[64..72].copy_from_slice(&path_pool_off.to_le_bytes());
+        man[72..80].copy_from_slice(&(path_pool.len() as u64).to_le_bytes());
+        let manifest_sha256: [u8; 32] = Sha256::digest(&man).into();
+        out.extend_from_slice(&man);
+
+        // 4. Hot Block Index + Integrity Table.
+        let (block_index_offset, integrity_offset, integrity_size, index_sha256) =
+            if blocks.is_empty() {
+                (0, 0, 0, EMPTY_SHA256)
+            } else {
+                pad_to(&mut out, ALIGN_16 as usize);
+                let idx_off = out.len() as u64;
+                let mut idx_bytes = Vec::with_capacity(blocks.len() * BLOCK_SIZE);
+                for b in &blocks {
+                    idx_bytes.extend_from_slice(&b.off.to_le_bytes());
+                    idx_bytes.extend_from_slice(&b.stored.to_le_bytes());
+                    idx_bytes.extend_from_slice(&b.logical.to_le_bytes());
+                    idx_bytes.push(b.codec);
+                    idx_bytes.push(0); // flags
+                    idx_bytes.extend_from_slice(&0u16.to_le_bytes());
+                    idx_bytes.extend_from_slice(&b.first_check.to_le_bytes());
+                }
+                out.extend_from_slice(&idx_bytes);
+
+                pad_to(&mut out, ALIGN_16 as usize);
+                let int_off = out.len() as u64;
+                let mut int_bytes = Vec::with_capacity(integrity.len() * 4);
+                for &c in &integrity {
+                    int_bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                out.extend_from_slice(&int_bytes);
+
+                let mut h = Sha256::new();
+                h.update(&idx_bytes);
+                h.update(&int_bytes);
+                let digest: [u8; 32] = h.finalize().into();
+                (idx_off, int_off, int_bytes.len() as u64, digest)
+            };
+
+        let archive_size = out.len() as u64;
+
+        // 5. Write header page in slot A (and identical mirror in slot B).
+        let mut page = vec![0u8; HEADER_PAGE_SIZE];
+        page[0..4].copy_from_slice(HEADER_MAGIC);
+        page[4..6].copy_from_slice(&0u16.to_le_bytes());
+        page[6..8].copy_from_slice(&2u16.to_le_bytes());
+        page[8..12].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        page[12..14].copy_from_slice(&REQUIRED_FEATURES_PROFILE.to_le_bytes());
+        page[16..24].copy_from_slice(&archive_size.to_le_bytes());
+        page[24..32].copy_from_slice(&catalog_offset.to_le_bytes());
+        page[32..40].copy_from_slice(&catalog_size.to_le_bytes());
+        page[56..64].copy_from_slice(&data_offset.to_le_bytes());
+        page[64..72].copy_from_slice(&data_size.to_le_bytes());
+        page[72..80].copy_from_slice(&manifest_offset.to_le_bytes());
+        page[80..88].copy_from_slice(&manifest_size.to_le_bytes());
+        page[88..96].copy_from_slice(&block_index_offset.to_le_bytes());
+        page[96..104].copy_from_slice(&(blocks.len() as u64).to_le_bytes());
+        page[104..112].copy_from_slice(&integrity_offset.to_le_bytes());
+        page[112..120].copy_from_slice(&integrity_size.to_le_bytes());
+        page[120..152].copy_from_slice(&catalog_sha256);
+        page[152..184].copy_from_slice(&manifest_sha256);
+        page[184..216].copy_from_slice(&index_sha256);
+        page[216..224].copy_from_slice(&1u64.to_le_bytes()); // generation
+        page[224..228].copy_from_slice(&CHECK_SIZE_BYTES.to_le_bytes());
+        let crc = crc32c(&page[0..252]);
+        page[252..256].copy_from_slice(&crc.to_le_bytes());
+
+        out[0..HEADER_PAGE_SIZE].copy_from_slice(&page);
+        out[HEADER_PAGE_SIZE..HEADER_AREA_SIZE as usize].copy_from_slice(&page);
+        out
+    }
+
+    #[test]
+    fn streaming_open_verify_full_and_tree_extract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nx_path = tmp.path().join("sample.nx");
+        let payload_zstd = b"hello zstd world ".repeat(1024);
+        let payload_raw = b"raw-file-bytes".to_vec();
+        let bytes = build_synthetic_nx(
+            &[
+                ("a_zstd.bin", &payload_zstd, true),
+                ("b_raw.bin", &payload_raw, false),
+            ],
+            true,
+        );
+        fs::write(&nx_path, &bytes).unwrap();
+
+        let archive = NxArchive::open(&nx_path).expect("streaming open should succeed");
+        assert_eq!(archive.snapshots().len(), 1);
+        assert!(archive.snapshots()[0].is_tree);
+        assert_eq!(archive.snapshots()[0].file_count, 2);
+        archive
+            .verify_full()
+            .expect("single-pass verify_full (including orphan block) should succeed");
+
+        let out_dir = tmp.path().join("out");
+        let cancelled = AtomicBool::new(false);
+        extract_nx(
+            &nx_path,
+            &out_dir,
+            true,
+            &cancelled,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .expect("extract_nx should succeed");
+        assert_eq!(fs::read(out_dir.join("a_zstd.bin")).unwrap(), payload_zstd);
+        assert_eq!(fs::read(out_dir.join("b_raw.bin")).unwrap(), payload_raw);
+    }
+
+    #[test]
+    fn corrupt_dnca_snapshot_errors_while_non_dnca_falls_back_to_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Snapshot with a root `.nca` carrying non-DNCA bytes (e.g. encrypted NCA) falls back to tree.
+        let mut non_dnca = vec![0u8; 0xC00];
+        non_dnca[0x200..0x204].copy_from_slice(b"NCA3");
+        let ok_path = tmp.path().join("non_dnca.nx");
+        fs::write(
+            &ok_path,
+            build_synthetic_nx(&[("encrypted.nca", &non_dnca, false)], false),
+        )
+        .unwrap();
+        let ok_archive = NxArchive::open(&ok_path).expect("non-DNCA .nca should fall back to tree");
+        assert!(ok_archive.snapshots()[0].is_tree);
+
+        // 2. Snapshot with a root `.nca` carrying `DNCA` magic but corrupt section/FsHeader hash must error.
+        let mut corrupt_dnca = vec![0u8; 0x1000];
+        corrupt_dnca[0x200..0x204].copy_from_slice(b"DNCA");
+        corrupt_dnca[0x205] = 1; // Meta
+        // Present section 0 (media offsets 6..8 -> 0xC00..0x1000), leaving FsHeader SHA-256 zeroed (invalid).
+        corrupt_dnca[0x240..0x244].copy_from_slice(&6u32.to_le_bytes());
+        corrupt_dnca[0x244..0x248].copy_from_slice(&8u32.to_le_bytes());
+        corrupt_dnca[0x248] = 1;
+        let bad_path = tmp.path().join("corrupt_dnca.nx");
+        fs::write(
+            &bad_path,
+            build_synthetic_nx(&[("broken.cnmt.nca", &corrupt_dnca, false)], false),
+        )
+        .unwrap();
+        let err = NxArchive::open(&bad_path)
+            .err()
+            .expect("corrupt DNCA snapshot must not silently fall back to tree");
+        assert!(
+            err.contains("FsHeader SHA-256 mismatch"),
+            "unexpected error: {err}"
         );
     }
 }

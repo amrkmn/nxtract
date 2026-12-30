@@ -39,6 +39,12 @@ pub struct NupEntrySummary {
     pub package_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub enum CachedArchiveSummary {
+    Loading,
+    Loaded(Option<NupEntrySummary>),
+}
+
 pub fn inspect_nup_summary(path: &Path) -> Option<NupEntrySummary> {
     let container = NupContainer::open(path).ok()?;
     let pkgs = container.packages();
@@ -117,11 +123,12 @@ pub struct NspEntryMeta {
     pub is_skipped_update: bool,
     pub is_newest_update: bool,
     pub nup_package_count: Option<usize>,
+    pub is_inspecting: bool,
 }
 
 pub fn analyze_nsp_entries(
     paths: &[PathBuf],
-    nup_cache: &HashMap<PathBuf, Option<NupEntrySummary>>,
+    nup_cache: &HashMap<PathBuf, CachedArchiveSummary>,
 ) -> Vec<NspEntryMeta> {
     let mut entries: Vec<NspEntryMeta> = paths
         .iter()
@@ -159,7 +166,7 @@ pub fn analyze_nsp_entries(
 
 fn parse_nsp_entry(
     path: &Path,
-    nup_cache: &HashMap<PathBuf, Option<NupEntrySummary>>,
+    nup_cache: &HashMap<PathBuf, CachedArchiveSummary>,
 ) -> NspEntryMeta {
     let file_name = path
         .file_name()
@@ -174,7 +181,11 @@ fn parse_nsp_entry(
 
     if is_nup_path(path) || is_nx_path(path) {
         let is_nx = is_nx_path(path);
-        let summary = nup_cache.get(path).and_then(|s| s.as_ref());
+        let (is_inspecting, summary) = match nup_cache.get(path) {
+            Some(CachedArchiveSummary::Loading) => (true, None),
+            Some(CachedArchiveSummary::Loaded(s)) => (false, s.as_ref()),
+            None => (false, None),
+        };
         let display_name = summary
             .and_then(|s| s.title_name.clone())
             .unwrap_or_else(|| stem.clone());
@@ -194,6 +205,7 @@ fn parse_nsp_entry(
             is_skipped_update: false,
             is_newest_update: false,
             nup_package_count,
+            is_inspecting,
         };
     }
 
@@ -284,6 +296,7 @@ fn parse_nsp_entry(
         is_skipped_update: false,
         is_newest_update: false,
         nup_package_count: None,
+        is_inspecting: false,
     }
 }
 

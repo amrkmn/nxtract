@@ -35,7 +35,7 @@ use nxtract_core::extractor::{
 };
 
 use ui::{
-    AppAssets, ICON_DOWNLOAD, NspEntryMeta, NspKind, NupEntrySummary, UiPalette,
+    AppAssets, CachedArchiveSummary, ICON_DOWNLOAD, NspEntryMeta, NspKind, UiPalette,
     analyze_nsp_entries, app_icon_asset, icon_svg, inspect_nup_summary, inspect_nx_summary,
 };
 
@@ -76,7 +76,7 @@ struct UnpackerApp {
     output_input: Entity<InputState>,
     auto_output_path: Option<String>,
     nsp_paths: Vec<PathBuf>,
-    nup_cache: HashMap<PathBuf, Option<NupEntrySummary>>,
+    nup_cache: HashMap<PathBuf, CachedArchiveSummary>,
     last_run_entries: Vec<NspEntryMeta>,
     log_buffer: String,
     log_input: Entity<TextareaState>,
@@ -483,14 +483,14 @@ impl UnpackerApp {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
+        let mut to_inspect = Vec::new();
         for path in paths {
             if !self.nsp_paths.contains(&path) {
-                if is_nup_path(&path) && !self.nup_cache.contains_key(&path) {
-                    let summary = inspect_nup_summary(&path);
-                    self.nup_cache.insert(path.clone(), summary);
-                } else if is_nx_path(&path) && !self.nup_cache.contains_key(&path) {
-                    let summary = inspect_nx_summary(&path);
-                    self.nup_cache.insert(path.clone(), summary);
+                if (is_nup_path(&path) || is_nx_path(&path)) && !self.nup_cache.contains_key(&path)
+                {
+                    self.nup_cache
+                        .insert(path.clone(), CachedArchiveSummary::Loading);
+                    to_inspect.push(path.clone());
                 }
                 self.nsp_paths.push(path);
                 changed = true;
@@ -499,6 +499,53 @@ impl UnpackerApp {
         if changed {
             self.sync_default_output(window, cx);
             cx.notify();
+        }
+        if !to_inspect.is_empty() {
+            cx.spawn(async move |this, cx| {
+                for path in to_inspect {
+                    let still_queued = this
+                        .update(cx, |app, _| app.nsp_paths.contains(&path))
+                        .unwrap_or(false);
+                    if !still_queued {
+                        continue;
+                    }
+                    let inspect_path = path.clone();
+                    let summary = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if is_nx_path(&inspect_path) {
+                                inspect_nx_summary(&inspect_path)
+                            } else {
+                                inspect_nup_summary(&inspect_path)
+                            }
+                        })
+                        .await;
+                    let updated = this.update(cx, |app, cx| {
+                        if app.nsp_paths.contains(&path) {
+                            app.nup_cache
+                                .insert(path.clone(), CachedArchiveSummary::Loaded(summary));
+                            if app.running
+                                && let Some(entry) =
+                                    app.last_run_entries.iter_mut().find(|e| e.path == path)
+                                && let Some(CachedArchiveSummary::Loaded(Some(info))) =
+                                    app.nup_cache.get(&path)
+                            {
+                                if let Some(ref title) = info.title_name {
+                                    entry.display_name = title.clone();
+                                }
+                                entry.version_label = info.version_label.clone();
+                                entry.nup_package_count = Some(info.package_count);
+                                entry.is_inspecting = false;
+                            }
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
     }
 

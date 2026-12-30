@@ -114,8 +114,11 @@ _nxtract_cli_completions() {
             fi
             ;;
         verify)
+            if [[ "${prev}" == "-j" || "${prev}" == "--jobs" ]]; then
+                return 0
+            fi
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--ignore-meta -q --quiet -h --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--ignore-meta -j --jobs -q --quiet -h --help" -- "${cur}") )
             else
                 _nxtract_cli_complete_paths -d "${cur}"
             fi
@@ -195,6 +198,7 @@ _nxtract-cli() {
                 verify)
                     _arguments -s -S \
                         '--ignore-meta[Skip .nxtract-state.json, extraction.json, and _nsp_work_*]' \
+                        '(-j --jobs)'{-j,--jobs}'[Number of parallel comparison workers]:jobs:' \
                         '(-q --quiet)'{-q,--quiet}'[Suppress progress updates]' \
                         '(-h --help)'{-h,--help}'[Print help message]' \
                         '1:first directory:_files -/' \
@@ -256,6 +260,7 @@ complete -c nxtract-cli -n "__fish_seen_subcommand_from status" -s h -l help -d 
 # verify
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -f -a "(__fish_complete_directories)"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -l ignore-meta -d "Skip .nxtract-state.json, extraction.json, and _nsp_work_*"
+complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -s j -l jobs -r -d "Number of parallel comparison workers"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -s q -l quiet -d "Suppress progress updates"
 complete -c nxtract-cli -n "__fish_seen_subcommand_from verify" -s h -l help -d "Print help message"
 
@@ -378,6 +383,8 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
             if ($wordToComplete -like '-*') {
                 $opts = @(
                     @('--ignore-meta', 'Skip .nxtract-state.json, extraction.json, and _nsp_work_*'),
+                    @('-j', 'Number of parallel comparison workers'),
+                    @('--jobs', 'Number of parallel comparison workers'),
                     @('-q', 'Suppress progress updates'),
                     @('--quiet', 'Suppress progress updates'),
                     @('-h', 'Print help message'),
@@ -458,6 +465,7 @@ mod tests {
             "no-verify",
             "quiet",
             "ignore-meta",
+            "jobs",
         ];
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
             let script = shell.script();

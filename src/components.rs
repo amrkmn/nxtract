@@ -236,10 +236,15 @@ impl UnpackerApp {
                         None,
                     )
                 } else if failed {
-                    let is_active = (entry.kind == NspKind::Base && self.current_stage == 1)
-                        || (entry.kind == NspKind::Update && self.current_stage == 2)
-                        || (entry.kind == NspKind::Dlc && self.current_stage == 3)
-                        || self.current_stage == 0;
+                    let is_archive = matches!(entry.kind, NspKind::Nx | NspKind::Nup);
+                    let is_active = if is_archive {
+                        self.active_unpack_index.is_none_or(|active| active == idx)
+                    } else {
+                        (entry.kind == NspKind::Base && self.current_stage == 1)
+                            || (entry.kind == NspKind::Update && self.current_stage == 2)
+                            || (entry.kind == NspKind::Dlc && self.current_stage == 3)
+                            || self.current_stage == 0
+                    };
                     if is_active {
                         (
                             ICON_X_CIRCLE,
@@ -248,7 +253,10 @@ impl UnpackerApp {
                             pal.error,
                             Some(pal.error_card_bg),
                         )
-                    } else if entry.kind == NspKind::Base && self.current_stage > 1 {
+                    } else if (is_archive
+                        && self.active_unpack_index.is_some_and(|active| idx < active))
+                        || (entry.kind == NspKind::Base && self.current_stage > 1)
+                    {
                         (
                             ICON_CHECK_CIRCLE,
                             pal.success,
@@ -290,6 +298,15 @@ impl UnpackerApp {
                         // Stage 2/3: ExeFS & RomFS (base + newest update)
                         if entry.kind == NspKind::Dlc {
                             (ICON_CIRCLE, pal.text_muted, "Waiting", pal.text_muted, None)
+                        } else if matches!(entry.kind, NspKind::Nx | NspKind::Nup)
+                            && let Some(active) = self.active_unpack_index
+                            && idx != active
+                        {
+                            if idx < active {
+                                (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
+                            } else {
+                                (ICON_CIRCLE, pal.text_muted, "Waiting", pal.text_muted, None)
+                            }
                         } else {
                             (
                                 ICON_LOADER,
@@ -306,21 +323,45 @@ impl UnpackerApp {
                     } else {
                         // Stage 4: DLC & cleanup
                         if entry.kind == NspKind::Dlc {
-                            (
-                                ICON_LOADER,
-                                pal.progress,
-                                "Extracting…",
-                                pal.text,
-                                Some(pal.row_active_bg),
-                            )
+                            if self.stage_title == "Complete" || !self.running {
+                                (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
+                            } else {
+                                (
+                                    ICON_LOADER,
+                                    pal.progress,
+                                    "Extracting…",
+                                    pal.text,
+                                    Some(pal.row_active_bg),
+                                )
+                            }
                         } else if matches!(entry.kind, NspKind::Nx | NspKind::Nup) {
-                            (
-                                ICON_LOADER,
-                                pal.progress,
-                                "DLC…",
-                                pal.text,
-                                Some(pal.row_active_bg),
-                            )
+                            if self.stage_title == "Complete" || !self.running {
+                                (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
+                            } else if let Some(active) = self.active_unpack_index
+                                && idx < active
+                            {
+                                (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
+                            } else if let Some(active) = self.active_unpack_index
+                                && idx > active
+                            {
+                                (ICON_CIRCLE, pal.text_muted, "Waiting", pal.text_muted, None)
+                            } else if self.stage_title.contains("DLC") {
+                                (
+                                    ICON_LOADER,
+                                    pal.progress,
+                                    "DLC…",
+                                    pal.text,
+                                    Some(pal.row_active_bg),
+                                )
+                            } else {
+                                (
+                                    ICON_LOADER,
+                                    pal.progress,
+                                    "Finishing…",
+                                    pal.text,
+                                    Some(pal.row_active_bg),
+                                )
+                            }
                         } else {
                             (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
                         }

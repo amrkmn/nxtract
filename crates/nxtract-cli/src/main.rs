@@ -69,6 +69,7 @@ enum CliCommand {
         dir_a: PathBuf,
         dir_b: PathBuf,
         ignore_meta: bool,
+        jobs: Option<usize>,
         quiet: bool,
     },
     Completions {
@@ -112,6 +113,7 @@ COMMANDS:
         Compare two extracted directory trees (relative paths, sizes, byte-for-byte contents).
         Options:
             --ignore-meta         Skip .nxtract-state.json, extraction.json, and _nsp_work_*
+            -j, --jobs <N>        Number of parallel comparison workers (default: up to 4)
             -q, --quiet           Suppress progress updates (still prints errors)
 
     completions <SHELL>
@@ -259,15 +261,28 @@ fn parse_extract(args: &[String]) -> Result<CliCommand, String> {
 fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
     let mut positional = Vec::new();
     let mut ignore_meta = false;
+    let mut jobs = None;
     let mut quiet = false;
-    for a in args {
-        match a.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--ignore-meta" => ignore_meta = true,
+            "-j" | "--jobs" => {
+                let raw = take_value(args, &mut i, "--jobs")?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid value for --jobs: {raw} (expected >= 1)"))?;
+                if parsed == 0 {
+                    return Err("Invalid value for --jobs: 0 (expected >= 1)".to_string());
+                }
+                jobs = Some(parsed);
+            }
             "-q" | "--quiet" => quiet = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => return Err(format!("Unknown option for verify: {s}")),
             path => positional.push(expand_user_path(path)),
         }
+        i += 1;
     }
     if positional.len() != 2 {
         return Err("verify requires exactly two directories: <DIR_A> <DIR_B>.".to_string());
@@ -278,6 +293,7 @@ fn parse_verify(args: &[String]) -> Result<CliCommand, String> {
         dir_a,
         dir_b,
         ignore_meta,
+        jobs,
         quiet,
     })
 }
@@ -1303,7 +1319,13 @@ fn files_equal_bytes(
     Ok(true)
 }
 
-fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool, quiet: bool) -> Result<(), String> {
+fn cmd_verify(
+    dir_a: &Path,
+    dir_b: &Path,
+    ignore_meta: bool,
+    jobs: Option<usize>,
+    quiet: bool,
+) -> Result<(), String> {
     let started = Instant::now();
     let tree_a = collect_tree(dir_a, ignore_meta)?;
     let tree_b = collect_tree(dir_b, ignore_meta)?;
@@ -1367,10 +1389,13 @@ fn cmd_verify(dir_a: &Path, dir_b: &Path, ignore_meta: bool, quiet: bool) -> Res
     let matched_files = AtomicUsize::new(0);
     let mismatch_count = AtomicUsize::new(0);
     let matched_bytes = AtomicU64::new(0);
-    let worker_count = std::thread::available_parallelism()
+    let default_workers = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
+        .unwrap_or(2)
+        .clamp(1, 4);
+    let worker_count = jobs
+        .unwrap_or(default_workers)
+        .max(1)
         .min(total_files.max(1));
 
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1499,8 +1524,9 @@ fn execute(args: &[String]) -> Result<(), String> {
             dir_a,
             dir_b,
             ignore_meta,
+            jobs,
             quiet,
-        } => cmd_verify(&dir_a, &dir_b, ignore_meta, quiet),
+        } => cmd_verify(&dir_a, &dir_b, ignore_meta, jobs, quiet),
         CliCommand::Completions { shell: Some(shell) } => {
             print!("{}", shell.script());
             Ok(())
@@ -1586,14 +1612,16 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(&s(&["verify", "--ignore-meta", "a", "b"])).unwrap(),
+            parse_args(&s(&["verify", "--ignore-meta", "-j", "2", "a", "b"])).unwrap(),
             CliCommand::Verify {
                 dir_a: PathBuf::from("a"),
                 dir_b: PathBuf::from("b"),
                 ignore_meta: true,
+                jobs: Some(2),
                 quiet: false,
             }
         );
+        assert!(parse_args(&s(&["verify", "--jobs", "0", "a", "b"])).is_err());
         assert_eq!(
             parse_args(&s(&["detect"])).unwrap(),
             CliCommand::Detect { keys: None }
@@ -1633,11 +1661,11 @@ mod tests {
         fs::write(b.join("romfs/data.bin"), b"hello").unwrap();
         fs::write(a.join("extraction.json"), b"[]").unwrap();
 
-        assert!(cmd_verify(&a, &b, true, true).is_ok());
-        assert!(cmd_verify(&a, &b, false, true).is_err());
+        assert!(cmd_verify(&a, &b, true, Some(2), true).is_ok());
+        assert!(cmd_verify(&a, &b, false, None, true).is_err());
 
         fs::write(b.join("romfs/data.bin"), b"world").unwrap();
-        let err = cmd_verify(&a, &b, true, true).unwrap_err();
+        let err = cmd_verify(&a, &b, true, Some(1), true).unwrap_err();
         assert!(err.contains("1 mismatch"), "got: {err}");
     }
 
