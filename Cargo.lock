@@ -4560,7 +4560,6 @@ version = "0.2.2"
 dependencies = [
  "indicatif",
  "nxtract-core",
- "sha2 0.10.9",
  "tempfile",
 ]
 
