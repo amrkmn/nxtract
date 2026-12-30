@@ -16,10 +16,10 @@ No external `nstool` binary is required. For Switch packages (`.nsp`, `.nsz`, `.
 
 ## Usage
 
-NXtract is a single desktop-first executable that includes both the GUI and a headless CLI:
+NXtract ships two separate executables bundled together in each release:
 
-- **Desktop GUI:** Run `nxtract` with no arguments (or `nxtract gui`), or launch it from your desktop / file manager.
-- **CLI:** Pass a command such as `extract`, `inspect`, `detect`, `status`, or `verify` to run without opening a window.
+- **Desktop GUI (`nxtract`):** Launch it from your desktop / file manager, or run `nxtract`.
+- **CLI (`nxtract-cli`):** Headless command-line tool for `extract`, `inspect`, `detect`, `status`, `verify`, and `completions`.
 
 ### Desktop GUI
 
@@ -31,41 +31,31 @@ NXtract is a single desktop-first executable that includes both the GUI and a he
 
 ### CLI
 
-The CLI runs extraction, container/asset inspection, checkpoint status checks, and directory verification without starting GPUI or requiring a display server:
+`nxtract-cli` runs extraction, container/asset inspection, checkpoint status checks, directory verification, and shell completion generation without starting GPUI or requiring a display server:
 
 ```bash
-nxtract --help
-nxtract --version
-nxtract gui
-nxtract detect
-nxtract inspect --keys /path/to/prod.keys game.xci
-nxtract status ./out base.nsp update.nsz
-nxtract extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
-nxtract extract --partition logo -o ./logo game.xci
-nxtract verify ./dir-a ./dir-b --ignore-meta
+nxtract-cli --help
+nxtract-cli --version
+nxtract-cli detect
+nxtract-cli inspect --keys /path/to/prod.keys game.xci
+nxtract-cli status ./out base.nsp update.nsz
+nxtract-cli extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
+nxtract-cli extract --partition logo -o ./logo game.xci
+nxtract-cli verify ./dir-a ./dir-b --ignore-meta
+nxtract-cli completions bash
 ```
 
-#### Using the CLI with the Linux AppImage
+#### Adding `nxtract-cli` to PATH
 
-The AppImage includes the CLI, so you can run commands directly on the file:
+The desktop app bundles `nxtract-cli` and shows an inline **Add `nxtract-cli` to PATH?** prompt on launch when it isn't configured yet (and offers to update or repair outdated/broken installs):
 
-```bash
-./nxtract-linux-x86_64.AppImage extract base.nsp -o ./out
-```
-
-To type `nxtract` from any terminal, link the AppImage into `~/.local/bin/nxtract` (make sure `~/.local/bin` is in your `$PATH`):
-
-```bash
-mkdir -p ~/.local/bin
-ln -sf /path/to/nxtract-linux-x86_64.AppImage ~/.local/bin/nxtract
-```
-
-- **AppImage managers:** Most managers create the desktop shortcut automatically, but keep the `.appimage` filename for GUI apps (`Terminal=false`). Point the symlink above to wherever your manager stores the AppImage.
-- **CLI-heavy / headless use:** Prefer the `.tar.gz` binary to avoid AppImage FUSE requirements and startup overhead.
+- **Linux AppImage:** Copies `nxtract-cli` out of the AppImage mount to `~/.local/bin/nxtract-cli`, so you don't need to symlink the AppImage or keep it mounted for CLI use.
+- **Linux / macOS `.tar.gz`:** Symlinks the bundled `nxtract-cli` into `~/.local/bin/nxtract-cli` (or run it directly from the extracted folder for headless use).
+- **Windows:** Choose **Add `nxtract-cli` to PATH** in the installer, or use the prompt in the GUI.
 
 ### Resuming interrupted runs
 
-If a run is cancelled, fails, or you close the app, a `.nxtract-state.json` checkpoint (and any temporary `.ncz` working files) stays in the output folder. When you reopen the app, click **Resume** to skip finished steps or **Discard session** to clear the session. Both temporary files are removed once extraction finishes.
+If a run is cancelled, fails, or you close the app, a `.nxtract-state.json` checkpoint (and any temporary `.nca` working files) stays in the output folder. When you reopen the app, click **Resume** to skip finished steps or **Discard session** to clear the session. Both temporary files are removed once extraction finishes.
 
 ### Config location
 
@@ -77,6 +67,8 @@ Settings (`prod.keys`, Light/Dark theme, and any unfinished session) are saved i
 
 ### Output layout
 
+#### Switch packages (`.nsp`, `.nsz`, `.xci`, `.xcz`)
+
 For one base game:
 
 ```text
@@ -87,11 +79,25 @@ output/
   extraction.json         # title IDs, versions, and output paths
 ```
 
-Multiple base games go into `<title-id>/` folders. Extra program NCAs go under `programs/<index>/`, and multi-NCA DLCs go under `content-<index>/romfs/`. Entitlement-only DLCs are logged without stopping the run.
+Multiple base games go into `<title-id>/` folders. Extra program NCAs go under `programs/<index>/`, and multi-NCA DLCs go under `content-<index>/romfs/`. Entitlement-only DLCs are logged without stopping the run. Using `nxtract-cli extract --partition <NAME>` writes raw partition entries to `output/<NAME>/`.
+
+#### `.nup` archives
+
+A single-package base `.nup` extracts directly into `output/`. Multi-package `.nup` archives use separate folders (with no `extraction.json`):
+
+```text
+output/
+  base/                          # launch base game
+  updates/<version>/             # update files
+  dlc/<title-id>/<version>/      # DLC files
+  programs/<title-id>/           # additional programs (and their updates/<version>/)
+```
+
+When extracting multiple `.nup` files in one run, each archive goes into its own `output/<archive-stem>/` subfolder.
 
 Notes:
 - `.nsp` and `.xci` packages stream directly from their containers with multi-threaded RomFS extraction (zero intermediate NCA copies on disk).
-- `.nsz` and `.xcz` payloads are decompressed in pure Rust (solid and block-compressed) with bounded parallel decompression.
+- `.nsz` and `.xcz` payloads stream directly from their containers in pure Rust (solid and block-compressed) with bounded parallel decompression (no intermediate `.ncz` copy on disk).
 - `.nup` requires no keys.
 - Updates require their matching base game. DLCs can be unpacked alone.
 
@@ -104,14 +110,14 @@ cargo test --workspace
 cargo build --release
 ```
 
-This produces the combined GUI + CLI executable at `target/release/nxtract` (`target/release/nxtract.exe` on Windows).
+This produces `target/release/nxtract` (GUI) and `target/release/nxtract-cli` (CLI), with `.exe` on Windows.
 
-You can also run CLI commands directly through Cargo:
+You can also run CLI commands directly through Cargo (use `--release` for full decompression speed):
 
 ```bash
-cargo run -- detect
-cargo run -- inspect --keys /path/to/prod.keys game.xci
-cargo run -- extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
+cargo run --release -p nxtract-cli -- detect
+cargo run --release -p nxtract-cli -- inspect --keys /path/to/prod.keys game.xci
+cargo run --release -p nxtract-cli -- extract base.nsp update.nsz -o ./out --keys /path/to/prod.keys
 ```
 
 ## Credits & License
