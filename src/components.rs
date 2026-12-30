@@ -313,6 +313,14 @@ impl UnpackerApp {
                                 pal.text,
                                 Some(pal.row_active_bg),
                             )
+                        } else if matches!(entry.kind, NspKind::Nx | NspKind::Nup) {
+                            (
+                                ICON_LOADER,
+                                pal.progress,
+                                "DLC…",
+                                pal.text,
+                                Some(pal.row_active_bg),
+                            )
                         } else {
                             (ICON_CHECK_CIRCLE, pal.success, "Done", pal.success, None)
                         }

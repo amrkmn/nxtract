@@ -48,16 +48,21 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.starts_with("Extracting DLC ")
         || trimmed.starts_with("DLC ")
+        || trimmed.contains("] DLC ")
         || trimmed.starts_with("Done.")
     {
         Some(3)
     } else if trimmed.contains(": RomFS")
+        || trimmed.starts_with("RomFS:")
         || lower.starts_with("[romfs]")
         || (lower.starts_with("[program ") && lower.contains("/ romfs]"))
         || trimmed.starts_with("Extracting Update ")
+        || trimmed.contains("] Update ")
+        || trimmed.contains("] Standalone Update ")
     {
         Some(2)
     } else if trimmed.contains(": ExeFS")
+        || trimmed.starts_with("ExeFS:")
         || lower.starts_with("[exefs]")
         || (lower.starts_with("[program ") && lower.contains("/ exefs]"))
         || trimmed.starts_with("Extracting game ")
@@ -71,6 +76,7 @@ fn detect_stage_from_log(line: &str) -> Option<usize> {
         || trimmed.starts_with("Decompressing ")
         || trimmed.starts_with("Reading title metadata")
         || trimmed.starts_with("Opened ")
+        || trimmed.starts_with("[NX]")
         || trimmed.starts_with("[NUP]")
         || trimmed.starts_with("[Switch]")
         || trimmed.starts_with("[NSP]")
@@ -94,15 +100,19 @@ fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
     if trimmed.starts_with("Finishing ")
         || trimmed == "Complete"
         || trimmed.starts_with("NUP - DLC")
+        || trimmed.starts_with("Extracting DLC")
     {
         Some(3)
     } else if trimmed == "RomFS"
         || trimmed.ends_with(": RomFS")
+        || trimmed.starts_with("Extracting RomFS")
+        || trimmed.starts_with("Extracting update")
         || current_lower.starts_with("romfs/")
     {
         Some(2)
     } else if trimmed == "ExeFS"
         || trimmed.ends_with(": ExeFS")
+        || trimmed.starts_with("Extracting ExeFS")
         || current_lower.starts_with("exefs/")
     {
         Some(1)
@@ -119,6 +129,7 @@ fn detect_stage_from_progress(stage: &str, current: &str) -> Option<usize> {
         || trimmed.starts_with("Decompressing NCZ")
         || trimmed.starts_with("Reading metadata")
         || trimmed.starts_with("Reading NUP TOC")
+        || trimmed.starts_with("Reading NX archive")
     {
         Some(0)
     } else {

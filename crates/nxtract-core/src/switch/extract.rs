@@ -689,7 +689,7 @@ where
     }
 
     // Pass 2: Decrypt and parse all .cnmt.nca files in memory (early keygen check).
-    progress(ProgressEvent::indeterminate("Reading metadata"));
+    progress(ProgressEvent::indeterminate("Reading metadata…"));
     let mut raw_titles: Vec<Cnmt> = Vec::new();
     for (name, src) in &cnmt_sources {
         let sub = src.open()?;
@@ -1158,6 +1158,12 @@ where
                     let mut exefs = active_nca.open_pfs0_section(0)?;
                     let exefs_files = exefs.entries().len();
                     let exefs_bytes: u64 = exefs.entries().iter().map(|e| e.size).sum();
+                    progress(ProgressEvent::bytes(
+                        "Extracting ExeFS…",
+                        0,
+                        exefs_bytes,
+                        String::new(),
+                    ));
                     let mut part = PartitionLogState::start(
                         &exefs_label,
                         exefs_files,
@@ -1168,7 +1174,15 @@ where
                     let (done_files, done_bytes) = exefs.extract_all_with_callback(
                         &exefs_dir,
                         &cancelled,
-                        &mut |name, sz, done, bytes| part.on_file(name, sz, done, bytes, log),
+                        &mut |name, sz, done, bytes| {
+                            progress(ProgressEvent::bytes(
+                                "Extracting ExeFS…",
+                                bytes,
+                                exefs_bytes.max(bytes),
+                                format!("exefs/{name}"),
+                            ));
+                            part.on_file(name, sz, done, bytes, log);
+                        },
                     )?;
                     part.finish(done_files, done_bytes, log);
                     grand_files = grand_files.saturating_add(done_files);
@@ -1191,7 +1205,7 @@ where
                     if romfs_dir.exists() {
                         let _ = fs::remove_dir_all(&romfs_dir);
                     }
-                    let stage = format!("Program {index}: RomFS");
+                    let stage = "Extracting RomFS…";
                     let (done_files, done_bytes) = if fs1.encryption_type == EncryptionType::AesCtrEx
                     {
                         let base_src = nca_sources
@@ -1205,7 +1219,7 @@ where
                             &keyset,
                             &title_keys,
                             &romfs_dir,
-                            &stage,
+                            stage,
                             &romfs_label,
                             &cancelled,
                             log,
@@ -1218,7 +1232,7 @@ where
                             &keyset,
                             &title_keys,
                             &romfs_dir,
-                            &stage,
+                            stage,
                             &romfs_label,
                             &cancelled,
                             log,
@@ -1303,14 +1317,14 @@ where
             let src = nca_sources
                 .get(&cid)
                 .ok_or_else(|| format!("Missing DLC Data NCA {cid}.nca"))?;
-            let stage = format!("DLC {:016X} RomFS", dlc.title_id);
+            let stage = "Extracting DLC…";
             let (done_files, done_bytes) = extract_standalone_romfs(
                 src,
                 0,
                 &keyset,
                 &title_keys,
                 &romfs_dir,
-                &stage,
+                stage,
                 &part_label,
                 &cancelled,
                 log,

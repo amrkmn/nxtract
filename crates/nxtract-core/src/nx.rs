@@ -921,7 +921,17 @@ fn verify_block_slice_crcs(
     Ok(())
 }
 
-struct ExtractState<'a, P: FnMut(ProgressEvent)> {
+struct PartitionLogState {
+    name: String,
+    total_files: usize,
+    total_bytes: u64,
+    done_files: usize,
+    done_bytes: u64,
+    next_percent_milestone: usize,
+    verbose_files: bool,
+}
+
+struct ExtractState<'a, L: FnMut(String), P: FnMut(ProgressEvent)> {
     src: &'a mut File,
     verify_hashes: bool,
     cancelled: &'a AtomicBool,
@@ -931,6 +941,7 @@ struct ExtractState<'a, P: FnMut(ProgressEvent)> {
     completed_bytes: u64,
     total_bytes: u64,
     last_progress: Instant,
+    log: &'a mut L,
     progress: &'a mut P,
 }
 
@@ -1632,12 +1643,14 @@ impl NxArchive {
         ))
     }
 
-    fn extract_exefs_from_dnca<P: FnMut(ProgressEvent)>(
+    #[allow(clippy::too_many_arguments)]
+    fn extract_exefs_from_dnca<L: FnMut(String), P: FnMut(ProgressEvent)>(
         &self,
         nca_fi: usize,
         exefs_dir: &Path,
         stage_label: &str,
         cancelled: &AtomicBool,
+        log: &mut L,
         progress: &mut P,
     ) -> Result<(usize, u64), String> {
         let reader = NxFileReader::open(self, nca_fi)?;
@@ -1678,7 +1691,14 @@ impl NxArchive {
         fs::create_dir_all(exefs_dir)
             .map_err(|e| format!("Failed to create {}: {e}", exefs_dir.display()))?;
         let entries: Vec<_> = pfs.entries().to_vec();
+        let total_files = entries.len();
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+        log(format!(
+            "  [exefs] {total_files} files ({})",
+            format_size(total_bytes)
+        ));
+        let verbose_files = total_files <= 32;
+        let mut next_milestone = 10usize;
         let mut done_bytes = 0u64;
         let mut done_files = 0usize;
         let mut buf = vec![0u8; 256 * 1024];
@@ -1712,7 +1732,7 @@ impl NxArchive {
                         stage_label,
                         done_bytes,
                         total_bytes.max(done_bytes),
-                        entry.name.clone(),
+                        format!("exefs/{}", entry.name),
                     ));
                     last_progress = Instant::now();
                 }
@@ -1721,19 +1741,44 @@ impl NxArchive {
                 .flush()
                 .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
             done_files += 1;
+            if verbose_files {
+                log(format!(
+                    "    exefs/{} ({})",
+                    entry.name,
+                    format_size(entry.size)
+                ));
+            } else if let Some(pct) = (done_files * 100).checked_div(total_files)
+                && pct >= next_milestone
+                && next_milestone < 100
+            {
+                log(format!(
+                    "  [exefs] {pct}% · {done_files} / {total_files} files ({} / {})",
+                    format_size(done_bytes),
+                    format_size(total_bytes),
+                ));
+                next_milestone = ((pct / 10) + 1) * 10;
+            }
+        }
+        if !verbose_files && total_files > 0 {
+            log(format!(
+                "  [exefs] done · {done_files} files ({})",
+                format_size(done_bytes)
+            ));
         }
         Ok((done_files, done_bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn extract_romfs_from_dnca<P: FnMut(ProgressEvent)>(
+    fn extract_romfs_from_dnca<L: FnMut(String), P: FnMut(ProgressEvent)>(
         &self,
         active_si: usize,
         nca_fi: usize,
         app_idx: u32,
         romfs_dir: &Path,
         stage_label: &str,
+        part_label: &str,
         cancelled: &AtomicBool,
+        log: &mut L,
         progress: &mut P,
     ) -> Result<(usize, u64), String> {
         let reader = NxFileReader::open(self, nca_fi)?;
@@ -1763,22 +1808,80 @@ impl NxArchive {
                 &mut base_nca,
                 base_sec_idx,
             )?;
-            romfs.extract_all_with_callback(
+            let total_files = romfs.files().len();
+            let total_bytes = romfs.total_bytes();
+            log(format!(
+                "  [{part_label}] {total_files} files ({}, BKTR patched)",
+                format_size(total_bytes)
+            ));
+            let verbose_files = total_files <= 32;
+            let mut next_milestone = 10usize;
+            let (done_files, done_bytes) = romfs.extract_all_with_callback(
                 romfs_dir,
                 stage_label,
                 cancelled,
                 progress,
-                &mut |_, _, _, _| {},
-            )
+                &mut |rel, sz, done, bytes| {
+                    if verbose_files {
+                        log(format!("    {part_label}/{rel} ({})", format_size(sz)));
+                    } else if let Some(pct) = (done * 100).checked_div(total_files)
+                        && pct >= next_milestone
+                        && next_milestone < 100
+                    {
+                        log(format!(
+                            "  [{part_label}] {pct}% · {done} / {total_files} files ({} / {})",
+                            format_size(bytes),
+                            format_size(total_bytes),
+                        ));
+                        next_milestone = ((pct / 10) + 1) * 10;
+                    }
+                },
+            )?;
+            if !verbose_files && total_files > 0 {
+                log(format!(
+                    "  [{part_label}] done · {done_files} files ({})",
+                    format_size(done_bytes)
+                ));
+            }
+            Ok((done_files, done_bytes))
         } else {
             let mut romfs = active_nca.open_romfs_section(sec_idx)?;
-            romfs.extract_all_with_callback(
+            let total_files = romfs.files().len();
+            let total_bytes = romfs.total_bytes();
+            log(format!(
+                "  [{part_label}] {total_files} files ({})",
+                format_size(total_bytes)
+            ));
+            let verbose_files = total_files <= 32;
+            let mut next_milestone = 10usize;
+            let (done_files, done_bytes) = romfs.extract_all_with_callback(
                 romfs_dir,
                 stage_label,
                 cancelled,
                 progress,
-                &mut |_, _, _, _| {},
-            )
+                &mut |rel, sz, done, bytes| {
+                    if verbose_files {
+                        log(format!("    {part_label}/{rel} ({})", format_size(sz)));
+                    } else if let Some(pct) = (done * 100).checked_div(total_files)
+                        && pct >= next_milestone
+                        && next_milestone < 100
+                    {
+                        log(format!(
+                            "  [{part_label}] {pct}% · {done} / {total_files} files ({} / {})",
+                            format_size(bytes),
+                            format_size(total_bytes),
+                        ));
+                        next_milestone = ((pct / 10) + 1) * 10;
+                    }
+                },
+            )?;
+            if !verbose_files && total_files > 0 {
+                log(format!(
+                    "  [{part_label}] done · {done_files} files ({})",
+                    format_size(done_bytes)
+                ));
+            }
+            Ok((done_files, done_bytes))
         }
     }
 
@@ -1836,14 +1939,27 @@ impl NxArchive {
                     prog_root.display()
                 ));
             }
-            let dv = active_snap
-                .display_version
+            let tid = prog_idx_opt
+                .and_then(|pi| self.programs.get(pi as usize))
+                .map(|p| p.id)
+                .unwrap_or(app.id);
+            let title_suffix = app
+                .title
                 .as_deref()
-                .map(|s| format!(" ({s})"))
+                .map(|n| format!(" ({n})"))
                 .unwrap_or_default();
+            let updated_tag = if active_snap.kind.is_update() {
+                " [updated]"
+            } else {
+                ""
+            };
             log(format!(
-                "  Extracting {} v{}{dv} (native DNCA) -> {}",
-                active_snap.kind.label(),
+                "Extracting {} {tid:016X} v{}{title_suffix}{updated_tag} -> {}",
+                if active_snap.kind.is_update() {
+                    "Base"
+                } else {
+                    active_snap.kind.label()
+                },
                 active_snap.numeric_version,
                 prog_root.display()
             ));
@@ -1854,9 +1970,9 @@ impl NxArchive {
                 &prog_root.join("exefs"),
                 "Extracting ExeFS…",
                 cancelled,
+                log,
                 progress,
             )?;
-            log(format!("    ExeFS: {ef} files ({})", format_size(eb)));
             total_files += ef;
             total_bytes = total_bytes.saturating_add(eb);
 
@@ -1866,10 +1982,11 @@ impl NxArchive {
                 app_idx,
                 &prog_root.join("romfs"),
                 "Extracting RomFS…",
+                "romfs",
                 cancelled,
+                log,
                 progress,
             )?;
-            log(format!("    RomFS: {rf} files ({})", format_size(rb)));
             total_files += rf;
             total_bytes = total_bytes.saturating_add(rb);
         }
@@ -1935,19 +2052,22 @@ impl NxArchive {
                         dest.display()
                     ));
                 }
+                log(format!(
+                    "Extracting DLC {dlc_tid:016X} v{} -> {}",
+                    snap.numeric_version,
+                    dest.display()
+                ));
                 let (df, db) = self.extract_romfs_from_dnca(
                     si,
                     fi,
                     app_idx,
                     &dest,
                     "Extracting DLC…",
+                    "romfs",
                     cancelled,
+                    log,
                     progress,
                 )?;
-                log(format!(
-                    "  DLC {dlc_tid:016X}: {df} files ({})",
-                    format_size(db)
-                ));
                 total_files += df;
                 total_bytes = total_bytes.saturating_add(db);
             }
@@ -1982,14 +2102,14 @@ impl NxArchive {
         (files, bytes)
     }
 
-    fn extract_file_to<P: FnMut(ProgressEvent)>(
+    fn extract_file_to<L: FnMut(String), P: FnMut(ProgressEvent)>(
         &self,
-        state: &mut ExtractState<'_, P>,
+        state: &mut ExtractState<'_, L, P>,
         file_idx: usize,
         dest_path: &Path,
         stage_label: &str,
         display_name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let rec = &self.files[file_idx];
         let out_file = File::create(dest_path)
             .map_err(|e| format!("Failed to create {}: {e}", dest_path.display()))?;
@@ -2059,15 +2179,20 @@ impl NxArchive {
                 return Err(format!("SHA-256 mismatch for {}", dest_path.display()));
             }
         }
-        Ok(())
+        Ok(rec.logical_size)
     }
 
-    fn extract_dir_recursive<P: FnMut(ProgressEvent)>(
+    #[allow(clippy::too_many_arguments)]
+    fn extract_dir_recursive<L: FnMut(String), P: FnMut(ProgressEvent)>(
         &self,
-        state: &mut ExtractState<'_, P>,
+        state: &mut ExtractState<'_, L, P>,
         dir_idx: u32,
         dest_dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        snap_kind: NxSnapshotKind,
         stage_label: &str,
+        part: &mut PartitionLogState,
     ) -> Result<(), String> {
         fs::create_dir_all(dest_dir)
             .map_err(|e| format!("Failed to create directory {}: {e}", dest_dir.display()))?;
@@ -2080,18 +2205,117 @@ impl NxArchive {
             let entry = &self.entries[ei as usize];
             let name = self.dir_name(entry);
             checked_name(name)?;
+            let rel_path = if rel_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
             let target = dest_dir.join(name);
             if entry.kind == 1 {
-                self.extract_dir_recursive(state, entry.target_index, &target, stage_label)?;
+                if depth == 0 {
+                    let sub_stage = if snap_kind == NxSnapshotKind::Dlc {
+                        "Extracting DLC…"
+                    } else if name == "exefs" {
+                        "Extracting ExeFS…"
+                    } else if name == "romfs" {
+                        "Extracting RomFS…"
+                    } else {
+                        stage_label
+                    };
+                    let (sub_files, sub_bytes) = self.snapshot_totals(entry.target_index);
+                    (state.log)(format!(
+                        "  [{rel_path}] {sub_files} files ({})",
+                        format_size(sub_bytes)
+                    ));
+                    (state.progress)(ProgressEvent::bytes(
+                        sub_stage,
+                        state.completed_bytes,
+                        state.total_bytes.max(state.completed_bytes),
+                        String::new(),
+                    ));
+                    let mut sub_part = PartitionLogState {
+                        name: rel_path.clone(),
+                        total_files: sub_files,
+                        total_bytes: sub_bytes,
+                        done_files: 0,
+                        done_bytes: 0,
+                        next_percent_milestone: 10,
+                        verbose_files: sub_files <= 32,
+                    };
+                    self.extract_dir_recursive(
+                        state,
+                        entry.target_index,
+                        &target,
+                        &rel_path,
+                        depth + 1,
+                        snap_kind,
+                        sub_stage,
+                        &mut sub_part,
+                    )?;
+                    if !sub_part.verbose_files && sub_part.total_files > 0 {
+                        let hash_desc = if state.verify_hashes {
+                            ", sha256 ok"
+                        } else {
+                            ""
+                        };
+                        (state.log)(format!(
+                            "  [{}] done · {} files ({}{hash_desc})",
+                            sub_part.name,
+                            sub_part.done_files,
+                            format_size(sub_part.done_bytes),
+                        ));
+                    }
+                } else {
+                    self.extract_dir_recursive(
+                        state,
+                        entry.target_index,
+                        &target,
+                        &rel_path,
+                        depth + 1,
+                        snap_kind,
+                        stage_label,
+                        part,
+                    )?;
+                }
             } else {
-                self.extract_file_to(
+                let file_size = self.extract_file_to(
                     state,
                     entry.target_index as usize,
                     &target,
                     stage_label,
-                    name,
+                    &rel_path,
                 )?;
                 state.completed_files += 1;
+                part.done_files += 1;
+                part.done_bytes = part.done_bytes.saturating_add(file_size);
+
+                if depth == 0 || part.verbose_files {
+                    let size_desc = if file_size == 0 {
+                        "empty, 0 B".to_string()
+                    } else {
+                        format_size(file_size)
+                    };
+                    let hash_desc = if state.verify_hashes {
+                        ", sha256 ok"
+                    } else {
+                        ""
+                    };
+                    (state.log)(format!("    {rel_path} ({size_desc}{hash_desc})"));
+                } else if let Some(pct) = (part.done_files * 100).checked_div(part.total_files)
+                    && pct >= part.next_percent_milestone
+                    && part.next_percent_milestone < 100
+                {
+                    (state.log)(format!(
+                        "  [{}] {}% · {} / {} files ({} / {})",
+                        part.name,
+                        pct,
+                        part.done_files,
+                        part.total_files,
+                        format_size(part.done_bytes),
+                        format_size(part.total_bytes),
+                    ));
+                    part.next_percent_milestone = ((pct / 10) + 1) * 10;
+                }
             }
         }
         Ok(())
@@ -4050,7 +4274,7 @@ where
             fs::create_dir_all(&target_dir)
                 .map_err(|e| format!("Failed to create {}: {e}", target_dir.display()))?;
             log(format!(
-                "=== Archive {}/{}: {} ===",
+                "[{}/{}] Extracting {}",
                 i + 1,
                 archives.len(),
                 archive_path.display()
@@ -4101,26 +4325,98 @@ where
     L: FnMut(String),
     P: FnMut(ProgressEvent),
 {
-    progress(ProgressEvent::indeterminate("Reading NX archive…"));
+    let archive_name = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| archive_path.display().to_string());
+
+    progress(ProgressEvent::indeterminate("Reading metadata…"));
 
     let archive = NxArchive::open(archive_path)?;
 
     let (ver_major, ver_minor) = archive.version();
+    let mut total_snap_files = 0usize;
+    let mut total_snap_bytes = 0u64;
+    for snap in archive.snapshots() {
+        let (f, b) = archive.snapshot_totals(snap.root_directory);
+        total_snap_files += f;
+        total_snap_bytes = total_snap_bytes.saturating_add(b);
+    }
+
     log(format!(
-        "NX archive v{ver_major}.{ver_minor} (generation {}, {}, {} blocks, {} snapshots)",
-        archive.generation(),
+        "[NX] {archive_name} ({}, v{ver_major}.{ver_minor}, gen {})",
         format_size(archive.file_size()),
-        archive.block_count(),
+        archive.generation(),
+    ));
+    log(format!(
+        "[NX] Manifest & index verified · {} {}, {} blocks, {} files ({})",
         archive.snapshots().len(),
+        if archive.snapshots().len() == 1 {
+            "snapshot"
+        } else {
+            "snapshots"
+        },
+        archive.block_count(),
+        total_snap_files,
+        format_size(total_snap_bytes),
     ));
 
-    for app in archive.applications() {
-        let title = app.title.as_deref().unwrap_or("(untitled)");
-        log(format!(
-            "  App {:016X} ({}) — {title}",
-            app.id,
-            app.platform.label()
-        ));
+    let dests = archive.snapshot_destinations(out_dir);
+    let snap_count = archive.snapshots().len();
+    for (idx, (snap, dest)) in archive.snapshots().iter().zip(dests.iter()).enumerate() {
+        let app = &archive.applications()[snap.application_index as usize];
+        let (s_files, s_bytes) = archive.snapshot_totals(snap.root_directory);
+        let tid = if snap.kind == NxSnapshotKind::Dlc {
+            snap.addon_title_id().unwrap_or(app.id)
+        } else {
+            snap.program_index
+                .and_then(|pi| archive.programs().get(pi as usize))
+                .map(|p| p.id)
+                .unwrap_or(app.id)
+        };
+        let mut meta_parts = Vec::new();
+        if snap.kind != NxSnapshotKind::Dlc
+            && let Some(ref title) = app.title
+        {
+            meta_parts.push(title.clone());
+        }
+        if let Some(ref dv) = snap.display_version {
+            if dv.starts_with('v') || dv.starts_with('V') {
+                meta_parts.push(dv.clone());
+            } else {
+                meta_parts.push(format!("v{dv}"));
+            }
+        }
+        if snap.kind != NxSnapshotKind::Dlc
+            && let Some(ref pub_name) = app.publisher
+        {
+            meta_parts.push(pub_name.clone());
+        }
+        let meta_suffix = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", meta_parts.join(" · "))
+        };
+        if snap.is_tree {
+            log(format!(
+                "  [Snapshot {}/{snap_count}] {} {:016X} v{}{meta_suffix} — {s_files} files ({}) -> {}",
+                idx + 1,
+                snap.kind.label(),
+                tid,
+                snap.numeric_version,
+                format_size(s_bytes),
+                dest.display()
+            ));
+        } else {
+            log(format!(
+                "  [Snapshot {}/{snap_count}] {} {:016X} v{}{meta_suffix} [native] — {s_files} files ({})",
+                idx + 1,
+                snap.kind.label(),
+                tid,
+                snap.numeric_version,
+                format_size(s_bytes),
+            ));
+        }
     }
 
     let mut completed_files = 0usize;
@@ -4159,7 +4455,6 @@ where
     }
 
     // 2. Extract tree snapshots (exefs/ + romfs/ + DLC + generic file trees).
-    let dests = archive.snapshot_destinations(out_dir);
     let extractable: Vec<usize> = archive
         .snapshots()
         .iter()
@@ -4192,15 +4487,16 @@ where
         completed_bytes,
         total_bytes: total_bytes.saturating_add(completed_bytes),
         last_progress: Instant::now(),
+        log,
         progress,
     };
 
-    let extractable_count = extractable.len();
-    for (idx, si) in extractable.into_iter().enumerate() {
+    for si in extractable {
         if state.cancelled.load(Ordering::SeqCst) {
             return Err("Extraction cancelled.".to_string());
         }
         let snap = &archive.snapshots()[si];
+        let app = &archive.applications()[snap.application_index as usize];
         let dest = &dests[si];
         if !used_dests.insert(dest.clone()) {
             return Err(format!(
@@ -4212,21 +4508,29 @@ where
         let stage_label = match snap.kind {
             NxSnapshotKind::Dlc => "Extracting DLC…",
             NxSnapshotKind::Update | NxSnapshotKind::StandaloneUpdate => "Extracting update…",
+            _ if snap.has_exefs => "Extracting ExeFS…",
             _ if snap.has_romfs => "Extracting RomFS…",
-            _ => "Extracting ExeFS…",
+            _ => "Extracting files…",
         };
-        let dv = snap
-            .display_version
+        let tid = if snap.kind == NxSnapshotKind::Dlc {
+            snap.addon_title_id().unwrap_or(app.id)
+        } else {
+            snap.program_index
+                .and_then(|pi| archive.programs().get(pi as usize))
+                .map(|p| p.id)
+                .unwrap_or(app.id)
+        };
+        let title_suffix = app
+            .title
             .as_deref()
-            .map(|s| format!(" ({s})"))
+            .filter(|_| snap.kind != NxSnapshotKind::Dlc)
+            .map(|n| format!(" ({n})"))
             .unwrap_or_default();
-        log(format!(
-            "  [{}/{}] {} v{}{dv} — {snap_files} files ({}) -> {}",
-            idx + 1,
-            extractable_count,
+        (state.log)(format!(
+            "Extracting {} {:016X} v{}{title_suffix} -> {}",
             snap.kind.label(),
+            tid,
             snap.numeric_version,
-            format_size(snap_bytes),
             dest.display()
         ));
 
@@ -4237,7 +4541,25 @@ where
             String::new(),
         ));
 
-        archive.extract_dir_recursive(&mut state, snap.root_directory, dest, stage_label)?;
+        let mut root_part = PartitionLogState {
+            name: snap.kind.label().to_string(),
+            total_files: snap_files,
+            total_bytes: snap_bytes,
+            done_files: 0,
+            done_bytes: 0,
+            next_percent_milestone: 10,
+            verbose_files: snap_files <= 32,
+        };
+        archive.extract_dir_recursive(
+            &mut state,
+            snap.root_directory,
+            dest,
+            "",
+            0,
+            snap.kind,
+            stage_label,
+            &mut root_part,
+        )?;
     }
 
     Ok((state.completed_files, state.completed_bytes))

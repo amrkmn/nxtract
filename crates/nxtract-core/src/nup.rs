@@ -890,9 +890,7 @@ where
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| archive.display().to_string());
 
-    progress(ProgressEvent::indeterminate(format!(
-        "Reading NUP TOC - {archive_name}"
-    )));
+    progress(ProgressEvent::indeterminate("Reading metadata…"));
     let container = NupContainer::open(archive)?;
 
     let mut total_files = 0usize;
@@ -1002,7 +1000,11 @@ where
         fs::create_dir_all(dest)
             .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
 
-        let stage = format!("NUP - {} {:016X}", pkg.kind.label(), pkg.title_id);
+        let stage = match pkg.kind {
+            NupPackageKind::Addon => "Extracting DLC…",
+            NupPackageKind::Update => "Extracting update…",
+            NupPackageKind::Base => "Extracting files…",
+        };
         let mut partition_state = PartitionLogState::default();
         extract_dir_recursive(
             &container,
@@ -1011,7 +1013,8 @@ where
             dest,
             "",
             0,
-            &stage,
+            pkg.kind,
+            stage,
             verify_hashes,
             cancelled,
             &mut buf,
@@ -1046,6 +1049,7 @@ fn extract_dir_recursive<L, P>(
     dest_dir: &Path,
     rel_prefix: &str,
     depth: usize,
+    pkg_kind: NupPackageKind,
     stage: &str,
     verify_hashes: bool,
     cancelled: &AtomicBool,
@@ -1087,6 +1091,15 @@ where
                 .map_err(|e| format!("Failed to create directory {}: {e}", sub_path.display()))?;
 
             if depth == 0 {
+                let sub_stage = if pkg_kind == NupPackageKind::Addon {
+                    "Extracting DLC…"
+                } else if safe == "exefs" {
+                    "Extracting ExeFS…"
+                } else if safe == "romfs" {
+                    "Extracting RomFS…"
+                } else {
+                    stage
+                };
                 let (sub_files, sub_bytes, _) = container.count_tree_stats(child);
                 log(format!(
                     "  [{sub_rel}] {sub_files} files ({})",
@@ -1108,7 +1121,8 @@ where
                     &sub_path,
                     &sub_rel,
                     depth + 1,
-                    stage,
+                    pkg_kind,
+                    sub_stage,
                     verify_hashes,
                     cancelled,
                     buf,
@@ -1136,6 +1150,7 @@ where
                     &sub_path,
                     &sub_rel,
                     depth + 1,
+                    pkg_kind,
                     stage,
                     verify_hashes,
                     cancelled,
