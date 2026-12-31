@@ -3,12 +3,40 @@ name: Build & Test
 on:
   push:
     branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "crates/**"
+      - "assets/**"
+      - "LICENSE"
+      - "licenses/**"
+      - ".github/workflows/build.yml"
+      - ".github/scripts/package-appimage.sh"
+      - ".github/scripts/stage-build-artifact.sh"
   pull_request:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "crates/**"
+      - "assets/**"
+      - "LICENSE"
+      - "licenses/**"
+      - ".github/workflows/build.yml"
+      - ".github/scripts/package-appimage.sh"
+      - ".github/scripts/stage-build-artifact.sh"
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_INCREMENTAL: 0
@@ -18,6 +46,7 @@ jobs:
   build:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -44,11 +73,13 @@ jobs:
             artifact: nxtract-windows-aarch64.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Cache and install Linux dependencies
         if: runner.os == 'Linux'
-        uses: awalsh128/cache-apt-pkgs-action@v2
+        uses: awalsh128/cache-apt-pkgs-action@e2386ded6683564b40299d8b8e2ecd74275cd899 # v2
         with:
           packages: >-
             libxkbcommon-dev
@@ -70,10 +101,10 @@ jobs:
         run: echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "nxtract"
           cache-on-failure: true
@@ -94,7 +125,7 @@ jobs:
         run: bash .github/scripts/stage-build-artifact.sh "${{ matrix.bin }}" "${{ matrix.artifact }}"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
           path: staging/${{ matrix.artifact }}
@@ -102,7 +133,7 @@ jobs:
 
       - name: Upload AppImage artifact (Linux)
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}.AppImage
           path: dist/${{ matrix.artifact }}.AppImage
