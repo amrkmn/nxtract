@@ -10,7 +10,7 @@ Download a build from [Releases](https://github.com/amrkmn/nxtract/releases):
 
 - **Linux (`x86_64` & `aarch64`):** `.AppImage` or `.tar.gz`
 - **macOS (`aarch64` / Apple Silicon):** `.tar.gz`
-- **Windows (`x86_64` & `aarch64`):** `.zip`
+- **Windows (`x86_64` & `aarch64`):** `-setup.exe` or portable `.zip`
 
 No external `nstool` binary is required. For Switch packages (`.nsp`, `.nsz`, `.xci`, `.xcz`), supply your own `prod.keys` (auto-detected from `~/.switch/prod.keys`, emulator folders, or next to the binary). `.nup` and `.nx` archives require no keys.
 
@@ -107,7 +107,7 @@ Install Rust via `rustup`. On Linux, install the Vulkan, Wayland/X11, `xkbcommon
 
 ```bash
 cargo test --workspace
-cargo build --release
+cargo build --workspace --release
 ```
 
 This produces `target/release/nxtract` (GUI) and `target/release/nxtract-cli` (CLI), with `.exe` on Windows.
