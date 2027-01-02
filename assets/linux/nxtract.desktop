@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=NXtract
-Comment=Extract RomFS and ExeFS from Nintendo Switch NSP and NUP files
+Comment=Cross-platform Nintendo Switch package extractor built with Rust and GPUI
 Exec=nxtract
 Icon=nxtract
 Categories=Utility;Archiving;
